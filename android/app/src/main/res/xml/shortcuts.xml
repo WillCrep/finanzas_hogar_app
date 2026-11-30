@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="register_transaction"
+        android:enabled="true"
+        android:icon="@drawable/ic_quick_add"
+        android:shortcutShortLabel="@string/shortcut_register_short"
+        android:shortcutLongLabel="@string/shortcut_register_long">
+        <intent
+            android:action="com.mifinanza.finanzas_hogar_app.QUICK_ACTION"
+            android:targetPackage="com.mifinanza.finanzas_hogar_app"
+            android:targetClass="com.mifinanza.finanzas_hogar_app.MainActivity">
+            <extra android:name="quick_action" android:value="transaction" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="debts"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_debt"
+        android:shortcutShortLabel="@string/shortcut_debts_short"
+        android:shortcutLongLabel="@string/shortcut_debts_long">
+        <intent
+            android:action="com.mifinanza.finanzas_hogar_app.QUICK_ACTION"
+            android:targetPackage="com.mifinanza.finanzas_hogar_app"
+            android:targetClass="com.mifinanza.finanzas_hogar_app.MainActivity">
+            <extra android:name="quick_action" android:value="debts" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="accounts"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_accounts"
+        android:shortcutShortLabel="@string/shortcut_accounts_short"
+        android:shortcutLongLabel="@string/shortcut_accounts_long">
+        <intent
+            android:action="com.mifinanza.finanzas_hogar_app.QUICK_ACTION"
+            android:targetPackage="com.mifinanza.finanzas_hogar_app"
+            android:targetClass="com.mifinanza.finanzas_hogar_app.MainActivity">
+            <extra android:name="quick_action" android:value="accounts" />
+        </intent>
+    </shortcut>
+</shortcuts>

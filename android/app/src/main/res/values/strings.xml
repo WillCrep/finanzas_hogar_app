@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_register_short">Registrar movimiento</string>
+    <string name="shortcut_register_long">Registrar gasto o ingreso</string>
+    <string name="shortcut_debts_short">Deudas</string>
+    <string name="shortcut_debts_long">Ver mis deudas</string>
+    <string name="shortcut_accounts_short">Cuentas</string>
+    <string name="shortcut_accounts_long">Ver mis cuentas</string>
+</resources>

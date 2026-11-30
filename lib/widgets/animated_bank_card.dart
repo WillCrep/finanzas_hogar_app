@@ -6,6 +6,7 @@ class AnimatedBankCard extends StatefulWidget {
   final Map<String, dynamic> account;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback? onTap;
   final int index;
 
   const AnimatedBankCard({
@@ -13,6 +14,7 @@ class AnimatedBankCard extends StatefulWidget {
     required this.account,
     required this.onEdit,
     required this.onDelete,
+    this.onTap,
     this.index = 0,
   });
 
@@ -20,7 +22,8 @@ class AnimatedBankCard extends StatefulWidget {
   State<AnimatedBankCard> createState() => _AnimatedBankCardState();
 }
 
-class _AnimatedBankCardState extends State<AnimatedBankCard> with SingleTickerProviderStateMixin {
+class _AnimatedBankCardState extends State<AnimatedBankCard>
+    with SingleTickerProviderStateMixin {
   late AnimationController _controller;
   late Animation<double> _scaleAnimation;
 
@@ -31,9 +34,10 @@ class _AnimatedBankCardState extends State<AnimatedBankCard> with SingleTickerPr
       vsync: this,
       duration: const Duration(milliseconds: 150),
     );
-    _scaleAnimation = Tween<double>(begin: 1.0, end: 0.97).animate(
-      CurvedAnimation(parent: _controller, curve: Curves.easeInOut),
-    );
+    _scaleAnimation = Tween<double>(
+      begin: 1.0,
+      end: 0.97,
+    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut));
   }
 
   @override
@@ -54,7 +58,7 @@ class _AnimatedBankCardState extends State<AnimatedBankCard> with SingleTickerPr
     final a = widget.account;
     final accountType = a['type'] as String? ?? 'Banco';
     final isTC = accountType.toLowerCase().contains('crédito');
-    final isShared = a['isShared'] == true;
+    final isShared = a['isShared'] == true || a['isShared'] == 1;
 
     final gradient = isTC
         ? const LinearGradient(
@@ -63,16 +67,16 @@ class _AnimatedBankCardState extends State<AnimatedBankCard> with SingleTickerPr
             end: Alignment.bottomRight,
           )
         : isShared
-            ? const LinearGradient(
-                colors: [Color(0xFF8B8DF4), Color(0xFFA5A6F6)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              )
-            : const LinearGradient(
-                colors: [Color(0xFF4E8E7E), Color(0xFF74C69D)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              );
+        ? const LinearGradient(
+            colors: [Color(0xFF8B8DF4), Color(0xFFA5A6F6)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          )
+        : const LinearGradient(
+            colors: [Color(0xFF4E8E7E), Color(0xFF74C69D)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          );
 
     return TweenAnimationBuilder<double>(
       duration: Duration(milliseconds: 400 + (widget.index * 100)),
@@ -85,6 +89,7 @@ class _AnimatedBankCardState extends State<AnimatedBankCard> with SingleTickerPr
         );
       },
       child: GestureDetector(
+        onTap: widget.onTap,
         onTapDown: (_) => _controller.forward(),
         onTapUp: (_) => _controller.reverse(),
         onTapCancel: () => _controller.reverse(),
@@ -160,7 +165,10 @@ class _AnimatedBankCardState extends State<AnimatedBankCard> with SingleTickerPr
                             ),
                           ),
                           PopupMenuButton<String>(
-                            icon: const Icon(Icons.more_vert, color: Colors.white),
+                            icon: const Icon(
+                              Icons.more_vert,
+                              color: Colors.white,
+                            ),
                             color: Theme.of(context).cardColor,
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(14),
@@ -225,7 +233,11 @@ class _AnimatedBankCardState extends State<AnimatedBankCard> with SingleTickerPr
                             ),
                           ),
                           const SizedBox(width: 10),
-                          const Icon(Icons.wifi, color: Colors.white70, size: 20),
+                          const Icon(
+                            Icons.wifi,
+                            color: Colors.white70,
+                            size: 20,
+                          ),
                         ],
                       ),
 

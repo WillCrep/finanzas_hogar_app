@@ -5,7 +5,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class ApiService {
   // Tu URL de producción en Azure
-  static const String baseUrl = 'http://192.168.18.22:7071/api'; //'https://jolly-mud-018639f0f.7.azurestaticapps.net/api';
+  static const String baseUrl =
+      'https://jolly-mud-018639f0f.7.azurestaticapps.net/api'; //'http://192.168.18.22:7071/api';
 
   // Acumulador de Logs para diagnóstico
   static String allLogs = '=== INICIO DEL REGISTRO ===\n';
@@ -24,7 +25,9 @@ class ApiService {
       if (!downloadDir.existsSync()) {
         downloadDir.createSync(recursive: true);
       }
-      final file = File('${downloadDir.path}/log_finanzas_${DateTime.now().millisecondsSinceEpoch}.txt');
+      final file = File(
+        '${downloadDir.path}/log_finanzas_${DateTime.now().millisecondsSinceEpoch}.txt',
+      );
       await file.writeAsString(allLogs);
       return file.path;
     } catch (e) {
@@ -44,9 +47,32 @@ class ApiService {
     return prefs.getString('jwt_token');
   }
 
+  static Future<void> saveCachedProfile(Map<String, dynamic> profile) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('cached_profile', jsonEncode(profile));
+  }
+
+  static Future<Map<String, dynamic>?> getCachedProfile() async {
+    final prefs = await SharedPreferences.getInstance();
+    final profile = prefs.getString('cached_profile');
+    if (profile == null) return null;
+    return jsonDecode(profile) as Map<String, dynamic>;
+  }
+
   static Future<void> logout() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('jwt_token');
+  }
+
+  // Asociación exclusivamente local. No se envían datos financieros.
+  static Future<void> saveLocalAccountLink(String email) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('local_account_email', email.trim().toLowerCase());
+  }
+
+  static Future<String?> getLocalAccountLink() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('local_account_email');
   }
 
   // =========================================================================
@@ -54,22 +80,21 @@ class ApiService {
   // =========================================================================
   static Future<Map<String, String>> _getHeaders() async {
     final token = await getToken();
-    return {
-      'Content-Type': 'application/json',
-      'x-access-token': token ?? '',
-    };
+    return {'Content-Type': 'application/json', 'x-access-token': token ?? ''};
   }
 
   // 1. LOGIN
   static Future<bool> login(String email, String password) async {
-    final url = '$baseUrl/auth/login';
+    final url = '$baseUrl/bnk/auth/login';
     log('POST Login a: $url');
     try {
-      final res = await http.post(
-        Uri.parse(url),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'email': email, 'password': password}),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'email': email, 'password': password}),
+          )
+          .timeout(const Duration(seconds: 40));
 
       log('Login HTTP ${res.statusCode} -> ${res.body}');
       if (res.statusCode == 200) {
@@ -91,20 +116,24 @@ class ApiService {
     String? householdName,
     String? inviteCode,
   }) async {
-    final url = '$baseUrl/auth/register';
+    final url = '$baseUrl/bnk/auth/register';
     log('POST Register a: $url');
     try {
-      final res = await http.post(
-        Uri.parse(url),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'fullName': fullName,
-          'email': email,
-          'password': password,
-          'householdName': householdName?.isEmpty == true ? null : householdName,
-          'inviteCode': inviteCode?.isEmpty == true ? null : inviteCode,
-        }),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'fullName': fullName,
+              'email': email,
+              'password': password,
+              'householdName': householdName?.isEmpty == true
+                  ? null
+                  : householdName,
+              'inviteCode': inviteCode?.isEmpty == true ? null : inviteCode,
+            }),
+          )
+          .timeout(const Duration(seconds: 40));
 
       log('Register HTTP ${res.statusCode} -> ${res.body}');
       if (res.statusCode == 201) {
@@ -123,7 +152,9 @@ class ApiService {
     final url = '$baseUrl/finance/init';
     log('GET Init a: $url');
     try {
-      final res = await http.get(Uri.parse(url), headers: await _getHeaders()).timeout(const Duration(seconds: 40));
+      final res = await http
+          .get(Uri.parse(url), headers: await _getHeaders())
+          .timeout(const Duration(seconds: 40));
       log('Respuesta /init HTTP ${res.statusCode}: ${res.body}');
       if (res.statusCode == 200) {
         return jsonDecode(res.body);
@@ -152,14 +183,21 @@ class ApiService {
       };
 
       if (type != null && type.isNotEmpty) queryParams['type'] = type;
-      if (accountId != null && accountId > 0) queryParams['accountId'] = accountId.toString();
-      if (categoryId != null && categoryId > 0) queryParams['categoryId'] = categoryId.toString();
-      if (search != null && search.trim().isNotEmpty) queryParams['search'] = search.trim();
+      if (accountId != null && accountId > 0)
+        queryParams['accountId'] = accountId.toString();
+      if (categoryId != null && categoryId > 0)
+        queryParams['categoryId'] = categoryId.toString();
+      if (search != null && search.trim().isNotEmpty)
+        queryParams['search'] = search.trim();
 
-      final uri = Uri.parse('$baseUrl/finance/transactions').replace(queryParameters: queryParams);
+      final uri = Uri.parse(
+        '$baseUrl/finance/transactions',
+      ).replace(queryParameters: queryParams);
       log('GET Transactions a: $uri');
 
-      final res = await http.get(uri, headers: await _getHeaders()).timeout(const Duration(seconds: 40));
+      final res = await http
+          .get(uri, headers: await _getHeaders())
+          .timeout(const Duration(seconds: 40));
       log('Respuesta /transactions HTTP ${res.statusCode} -> ${res.body}');
 
       if (res.statusCode == 200) {
@@ -185,22 +223,24 @@ class ApiService {
     List<Map<String, dynamic>>? items,
   }) async {
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/finance/transactions'),
-        headers: await _getHeaders(),
-        body: jsonEncode({
-          'accountId': accountId,
-          'categoryId': categoryId,
-          'amount': amount,
-          'transactionType': type,
-          'transactionDate': date,
-          'description': description,
-          'isHouseholdExpense': isHouseholdExpense,
-          'storeName': storeName,
-          'locationAddress': locationAddress,
-          'items': items,
-        }),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/finance/transactions'),
+            headers: await _getHeaders(),
+            body: jsonEncode({
+              'accountId': accountId,
+              'categoryId': categoryId,
+              'amount': amount,
+              'transactionType': type,
+              'transactionDate': date,
+              'description': description,
+              'isHouseholdExpense': isHouseholdExpense,
+              'storeName': storeName,
+              'locationAddress': locationAddress,
+              'items': items,
+            }),
+          )
+          .timeout(const Duration(seconds: 40));
       return res.statusCode == 201;
     } catch (e) {
       log('Excepción createTransaction: $e');
@@ -217,17 +257,19 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/finance/accounts'),
-        headers: await _getHeaders(),
-        body: jsonEncode({
-          'name': name,
-          'accountTypeId': accountTypeId,
-          'initialBalance': initialBalance,
-          'currency': currency,
-          'isSharedHousehold': isSharedHousehold,
-        }),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/finance/accounts'),
+            headers: await _getHeaders(),
+            body: jsonEncode({
+              'name': name,
+              'accountTypeId': accountTypeId,
+              'initialBalance': initialBalance,
+              'currency': currency,
+              'isSharedHousehold': isSharedHousehold,
+            }),
+          )
+          .timeout(const Duration(seconds: 40));
       return res.statusCode == 201;
     } catch (_) {
       return false;
@@ -242,17 +284,19 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http.put(
-        Uri.parse('$baseUrl/finance/accounts'),
-        headers: await _getHeaders(),
-        body: jsonEncode({
-          'accountId': accountId,
-          'name': name,
-          'accountTypeId': accountTypeId,
-          'currency': currency,
-          'isSharedHousehold': isSharedHousehold,
-        }),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/finance/accounts'),
+            headers: await _getHeaders(),
+            body: jsonEncode({
+              'accountId': accountId,
+              'name': name,
+              'accountTypeId': accountTypeId,
+              'currency': currency,
+              'isSharedHousehold': isSharedHousehold,
+            }),
+          )
+          .timeout(const Duration(seconds: 40));
       return res.statusCode == 200;
     } catch (_) {
       return false;
@@ -261,10 +305,12 @@ class ApiService {
 
   static Future<bool> deleteAccount(int accountId) async {
     try {
-      final res = await http.delete(
-        Uri.parse('$baseUrl/finance/accounts/$accountId'),
-        headers: await _getHeaders(),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .delete(
+            Uri.parse('$baseUrl/finance/accounts/$accountId'),
+            headers: await _getHeaders(),
+          )
+          .timeout(const Duration(seconds: 40));
       return res.statusCode == 200;
     } catch (_) {
       return false;
@@ -272,12 +318,20 @@ class ApiService {
   }
 
   // 7. PATRIMONIO / INVENTARIO
-  static Future<List<dynamic>> getAssets() async {
+  static Future<List<dynamic>?> getAssets() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/finance/assets'), headers: await _getHeaders()).timeout(const Duration(seconds: 40));
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl/finance/assets'),
+            headers: await _getHeaders(),
+          )
+          .timeout(const Duration(seconds: 40));
       if (res.statusCode == 200) return jsonDecode(res.body);
-    } catch (_) {}
-    return [];
+      log('Error /assets HTTP ${res.statusCode}: ${res.body}');
+    } catch (e) {
+      log('Excepción /assets: $e');
+    }
+    return null;
   }
 
   static Future<bool> createAsset({
@@ -290,19 +344,21 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/finance/assets'),
-        headers: await _getHeaders(),
-        body: jsonEncode({
-          'name': name,
-          'category': category,
-          'purchasePrice': purchasePrice,
-          'currentEstimatedValue': currentEstimatedValue,
-          'roomLocation': roomLocation,
-          'warrantyExpirationDate': warrantyDate,
-          'isSharedHousehold': isSharedHousehold,
-        }),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/finance/assets'),
+            headers: await _getHeaders(),
+            body: jsonEncode({
+              'name': name,
+              'category': category,
+              'purchasePrice': purchasePrice,
+              'currentEstimatedValue': currentEstimatedValue,
+              'roomLocation': roomLocation,
+              'warrantyExpirationDate': warrantyDate,
+              'isSharedHousehold': isSharedHousehold,
+            }),
+          )
+          .timeout(const Duration(seconds: 40));
       return res.statusCode == 201;
     } catch (_) {
       return false;
@@ -319,30 +375,40 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/finance/subscriptions'),
-        headers: await _getHeaders(),
-        body: jsonEncode({
-          'name': name,
-          'amount': amount,
-          'dueDay': dueDay,
-          'accountId': accountId,
-          'currency': currency,
-          'isSharedHousehold': isSharedHousehold,
-        }),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/finance/subscriptions'),
+            headers: await _getHeaders(),
+            body: jsonEncode({
+              'name': name,
+              'amount': amount,
+              'dueDay': dueDay,
+              'accountId': accountId,
+              'currency': currency,
+              'isSharedHousehold': isSharedHousehold,
+            }),
+          )
+          .timeout(const Duration(seconds: 40));
       return res.statusCode == 201;
     } catch (_) {
       return false;
     }
   }
 
-  static Future<List<dynamic>> getSubscriptions() async {
+  static Future<List<dynamic>?> getSubscriptions() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/finance/subscriptions'), headers: await _getHeaders()).timeout(const Duration(seconds: 40));
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl/finance/subscriptions'),
+            headers: await _getHeaders(),
+          )
+          .timeout(const Duration(seconds: 40));
       if (res.statusCode == 200) return jsonDecode(res.body);
-    } catch (_) {}
-    return [];
+      log('Error /subscriptions HTTP ${res.statusCode}: ${res.body}');
+    } catch (e) {
+      log('Excepción /subscriptions: $e');
+    }
+    return null;
   }
 
   // 9. METAS DE AHORRO (CON MONEDA DINÁMICA)
@@ -354,64 +420,88 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/finance/goals'),
-        headers: await _getHeaders(),
-        body: jsonEncode({
-          'name': name,
-          'targetAmount': targetAmount,
-          'currentSavedAmount': currentSavedAmount,
-          'currency': currency,
-          'isSharedHousehold': isSharedHousehold,
-        }),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/finance/goals'),
+            headers: await _getHeaders(),
+            body: jsonEncode({
+              'name': name,
+              'targetAmount': targetAmount,
+              'currentSavedAmount': currentSavedAmount,
+              'currency': currency,
+              'isSharedHousehold': isSharedHousehold,
+            }),
+          )
+          .timeout(const Duration(seconds: 40));
       return res.statusCode == 201;
     } catch (_) {
       return false;
     }
   }
 
-  static Future<List<dynamic>> getSavingsGoals() async {
+  static Future<List<dynamic>?> getSavingsGoals() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/finance/goals'), headers: await _getHeaders()).timeout(const Duration(seconds: 40));
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl/finance/goals'),
+            headers: await _getHeaders(),
+          )
+          .timeout(const Duration(seconds: 40));
       if (res.statusCode == 200) return jsonDecode(res.body);
-    } catch (_) {}
-    return [];
+      log('Error /goals HTTP ${res.statusCode}: ${res.body}');
+    } catch (e) {
+      log('Excepción /goals: $e');
+    }
+    return null;
   }
 
   // 10. BALANCE DEL HOGAR (SPLITWISE)
   static Future<Map<String, dynamic>?> getHouseholdSettlement() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/finance/household/settlement'), headers: await _getHeaders()).timeout(const Duration(seconds: 40));
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl/finance/household/settlement'),
+            headers: await _getHeaders(),
+          )
+          .timeout(const Duration(seconds: 40));
       if (res.statusCode == 200) return jsonDecode(res.body);
     } catch (_) {}
     return null;
   }
 
   // 11. CATEGORÍAS
-  static Future<bool> createCategory({required String name, required String type}) async {
+  static Future<bool> createCategory({
+    required String name,
+    required String type,
+  }) async {
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/finance/categories'),
-        headers: await _getHeaders(),
-        body: jsonEncode({'name': name, 'type': type, 'color': '#6BA292'}),
-      ).timeout(const Duration(seconds: 40));
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/finance/categories'),
+            headers: await _getHeaders(),
+            body: jsonEncode({'name': name, 'type': type, 'color': '#6BA292'}),
+          )
+          .timeout(const Duration(seconds: 40));
       return res.statusCode == 201;
     } catch (_) {
       return false;
     }
   }
 
-// 12. ESCANEAR BOLETA CON 1 O VARIAS FOTOS
-  static Future<Map<String, dynamic>?> scanReceipt(List<String> imagesBase64) async {
+  // 12. ESCANEAR BOLETA CON 1 O VARIAS FOTOS
+  static Future<Map<String, dynamic>?> scanReceipt(
+    List<String> imagesBase64,
+  ) async {
     final url = '$baseUrl/finance/scan-receipt';
     log('POST ScanReceipt (${imagesBase64.length} foto/s) a: $url');
     try {
-      final res = await http.post(
-        Uri.parse(url),
-        headers: await _getHeaders(),
-        body: jsonEncode({'imagesBase64': imagesBase64}),
-      ).timeout(const Duration(seconds: 50));
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: await _getHeaders(),
+            body: jsonEncode({'imagesBase64': imagesBase64}),
+          )
+          .timeout(const Duration(seconds: 50));
 
       log('Respuesta Scan HTTP ${res.statusCode} -> ${res.body}');
       if (res.statusCode == 200) {

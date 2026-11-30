@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/api_service.dart';
+import '../services/local_db_service.dart';
 import '../theme/app_theme.dart';
 
 class AuthScreen extends StatefulWidget {
@@ -34,7 +35,9 @@ class _AuthScreenState extends State<AuthScreen> {
   Future<void> submit() async {
     if (emailCtrl.text.trim().isEmpty || passCtrl.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Por favor completa el correo y la contraseña.')),
+        const SnackBar(
+          content: Text('Por favor completa el correo y la contraseña.'),
+        ),
       );
       return;
     }
@@ -51,7 +54,10 @@ class _AuthScreenState extends State<AuthScreen> {
 
     try {
       if (isLogin) {
-        ok = await ApiService.login(emailCtrl.text.trim(), passCtrl.text.trim());
+        ok = await ApiService.login(
+          emailCtrl.text.trim(),
+          passCtrl.text.trim(),
+        );
       } else {
         ok = await ApiService.register(
           fullName: nameCtrl.text.trim(),
@@ -63,6 +69,9 @@ class _AuthScreenState extends State<AuthScreen> {
       }
 
       if (ok) {
+        // El inicio de sesión solo obtiene y guarda el token JWT.
+        // Los datos financieros permanecen exclusivamente en SQLite local.
+        await _offerLocalAccountLink(emailCtrl.text.trim());
         widget.onLoginSuccess();
       } else {
         if (!mounted) return;
@@ -76,6 +85,65 @@ class _AuthScreenState extends State<AuthScreen> {
         setState(() => isLoading = false);
       }
     }
+  }
+
+  Future<void> _offerLocalAccountLink(String email) async {
+    final hasLocalData = await LocalDbService.hasLocalFinancialData();
+    if (!hasLocalData || !mounted) return;
+
+    final normalizedEmail = email.trim().toLowerCase();
+    final linkedEmail = await ApiService.getLocalAccountLink();
+    if (linkedEmail != null && linkedEmail != normalizedEmail) {
+      await _showLocalLinkInfo(linkedEmail);
+      return;
+    }
+    if (linkedEmail != null) return;
+
+    final shouldLink = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Datos locales encontrados'),
+        content: Text(
+          'Tienes datos guardados en este dispositivo. ¿Quieres asociarlos localmente con $email?\n\n'
+          'Esto solo guardará la relación en tu dispositivo. No se subirán cuentas, movimientos ni ningún otro dato a la nube.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Ahora no'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Asociar localmente'),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldLink == true) {
+      await ApiService.saveLocalAccountLink(normalizedEmail);
+    }
+  }
+
+  Future<void> _showLocalLinkInfo(String linkedEmail) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Datos locales ya asociados'),
+        content: Text(
+          'Los datos de este dispositivo están asociados localmente con $linkedEmail. '
+          'No se modificaron ni se enviaron al backend.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Entendido'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showErrorSnackBar() {
@@ -174,14 +242,20 @@ class _AuthScreenState extends State<AuthScreen> {
                     const SizedBox(height: 16),
                     Text(
                       isLogin ? 'Bienvenido' : 'Crear Cuenta',
-                      style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+                      style: const TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w800,
+                      ),
                     ),
                     const SizedBox(height: 20),
 
                     if (!isLogin) ...[
                       TextField(
                         controller: nameCtrl,
-                        decoration: const InputDecoration(labelText: 'Nombre Completo', prefixIcon: Icon(Icons.person_outline)),
+                        decoration: const InputDecoration(
+                          labelText: 'Nombre Completo',
+                          prefixIcon: Icon(Icons.person_outline),
+                        ),
                       ),
                       const SizedBox(height: 12),
                     ],
@@ -189,26 +263,38 @@ class _AuthScreenState extends State<AuthScreen> {
                     TextField(
                       controller: emailCtrl,
                       keyboardType: TextInputType.emailAddress,
-                      decoration: const InputDecoration(labelText: 'Correo Electrónico', prefixIcon: Icon(Icons.email_outlined)),
+                      decoration: const InputDecoration(
+                        labelText: 'Correo Electrónico',
+                        prefixIcon: Icon(Icons.email_outlined),
+                      ),
                     ),
                     const SizedBox(height: 12),
 
                     TextField(
                       controller: passCtrl,
                       obscureText: true,
-                      decoration: const InputDecoration(labelText: 'Contraseña', prefixIcon: Icon(Icons.lock_outline)),
+                      decoration: const InputDecoration(
+                        labelText: 'Contraseña',
+                        prefixIcon: Icon(Icons.lock_outline),
+                      ),
                     ),
                     const SizedBox(height: 12),
 
                     if (!isLogin) ...[
                       TextField(
                         controller: homeCtrl,
-                        decoration: const InputDecoration(labelText: 'Nombre del Hogar (Ej: Depa 402)', prefixIcon: Icon(Icons.home_outlined)),
+                        decoration: const InputDecoration(
+                          labelText: 'Nombre del Hogar (Ej: Depa 402)',
+                          prefixIcon: Icon(Icons.home_outlined),
+                        ),
                       ),
                       const SizedBox(height: 12),
                       TextField(
                         controller: codeCtrl,
-                        decoration: const InputDecoration(labelText: 'O Código Invitación (CASA-XXXX)', prefixIcon: Icon(Icons.tag)),
+                        decoration: const InputDecoration(
+                          labelText: 'O Código Invitación (CASA-XXXX)',
+                          prefixIcon: Icon(Icons.tag),
+                        ),
                       ),
                       const SizedBox(height: 12),
                     ],
@@ -222,18 +308,26 @@ class _AuthScreenState extends State<AuthScreen> {
                         style: ElevatedButton.styleFrom(
                           backgroundColor: AppColors.pastelSage,
                           foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
                         ),
                         onPressed: isLoading ? null : submit,
                         child: isLoading
                             ? const SizedBox(
                                 width: 20,
                                 height: 20,
-                                child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
+                                child: CircularProgressIndicator(
+                                  color: Colors.white,
+                                  strokeWidth: 2.5,
+                                ),
                               )
                             : Text(
                                 isLogin ? 'Ingresar' : 'Registrarme',
-                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 16,
+                                ),
                               ),
                       ),
                     ),
@@ -242,16 +336,41 @@ class _AuthScreenState extends State<AuthScreen> {
                     TextButton(
                       onPressed: () => setState(() => isLogin = !isLogin),
                       child: Text(
-                        isLogin ? '¿No tienes cuenta? Regístrate' : '¿Ya tienes cuenta? Inicia sesión',
-                        style: const TextStyle(color: AppColors.pastelSage, fontWeight: FontWeight.bold),
+                        isLogin
+                            ? '¿No tienes cuenta? Regístrate'
+                            : '¿Ya tienes cuenta? Inicia sesión',
+                        style: const TextStyle(
+                          color: AppColors.pastelSage,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
+                    ),
+
+                    const SizedBox(height: 4),
+                    OutlinedButton.icon(
+                      onPressed: isLoading ? null : widget.onLoginSuccess,
+                      icon: const Icon(Icons.phone_android_outlined),
+                      label: const Text('Continuar sin iniciar sesión'),
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Tus datos se guardarán únicamente en este dispositivo.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 11, color: Colors.grey),
                     ),
 
                     const SizedBox(height: 12),
                     // Botón para ver diagnóstico en cualquier momento
                     TextButton.icon(
-                      icon: const Icon(Icons.info_outline, size: 14, color: Colors.grey),
-                      label: const Text('Ver diagnóstico de conexión', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                      icon: const Icon(
+                        Icons.info_outline,
+                        size: 14,
+                        color: Colors.grey,
+                      ),
+                      label: const Text(
+                        'Ver diagnóstico de conexión',
+                        style: TextStyle(fontSize: 11, color: Colors.grey),
+                      ),
                       onPressed: _showLogDialog,
                     ),
                   ],

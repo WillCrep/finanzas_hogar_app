@@ -1,11 +1,24 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'screens/auth_screen.dart';
 import 'screens/main_screen.dart';
 import 'services/api_service.dart';
+import 'services/payment_notification_service.dart';
 import 'theme/app_theme.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const FinanceApp());
+
+  // La inicialización de notificaciones no debe bloquear el primer frame.
+  // En algunos dispositivos/versiones de Android el plugin de zona horaria
+  // puede fallar o tardar durante el arranque de una build release.
+  try {
+    await PaymentNotificationService.initialize();
+  } catch (error, stackTrace) {
+    debugPrint('No se pudieron inicializar las notificaciones: $error');
+    debugPrintStack(stackTrace: stackTrace);
+  }
 }
 
 class FinanceApp extends StatefulWidget {
@@ -16,14 +29,31 @@ class FinanceApp extends StatefulWidget {
 }
 
 class _FinanceAppState extends State<FinanceApp> {
+  static const _quickActions = MethodChannel('com.mifinanza.finanzas_hogar_app/quick_actions');
   bool isDarkMode = true;
   bool isAuthenticated = false;
   bool isCheckingAuth = true;
+  String? pendingQuickAction;
 
   @override
   void initState() {
     super.initState();
+    _quickActions.setMethodCallHandler((call) async {
+      if (call.method == 'quickAction' && call.arguments is String) {
+        setState(() => pendingQuickAction = call.arguments as String);
+      }
+    });
+    _loadInitialQuickAction();
     checkAuth();
+  }
+
+  Future<void> _loadInitialQuickAction() async {
+    try {
+      final action = await _quickActions.invokeMethod<String>('getInitialQuickAction');
+      if (action != null && mounted) setState(() => pendingQuickAction = action);
+    } on PlatformException {
+      // El canal solo existe en Android; las demás plataformas continúan normal.
+    }
   }
 
   Future<void> checkAuth() async {
@@ -47,19 +77,24 @@ class _FinanceAppState extends State<FinanceApp> {
       darkTheme: AppTheme.dark(),
       themeMode: isDarkMode ? ThemeMode.dark : ThemeMode.light,
       home: isCheckingAuth
-          ? const Scaffold(body: Center(child: CircularProgressIndicator(color: AppColors.pastelSage)))
+          ? const Scaffold(
+              body: Center(
+                child: CircularProgressIndicator(color: AppColors.pastelSage),
+              ),
+            )
           : isAuthenticated
-              ? MainScreen(
-                  isDarkMode: isDarkMode,
-                  onToggleTheme: toggleTheme,
-                  onLogout: () async {
-                    await ApiService.logout();
-                    setState(() => isAuthenticated = false);
-                  },
-                )
-              : AuthScreen(
-                  onLoginSuccess: () => setState(() => isAuthenticated = true),
-                ),
+          ? MainScreen(
+              quickAction: pendingQuickAction,
+              isDarkMode: isDarkMode,
+              onToggleTheme: toggleTheme,
+              onLogout: () async {
+                await ApiService.logout();
+                setState(() => isAuthenticated = false);
+              },
+            )
+          : AuthScreen(
+              onLoginSuccess: () => setState(() => isAuthenticated = true),
+            ),
     );
   }
 }

@@ -5,8 +5,14 @@ import '../theme/app_theme.dart';
 class AnimatedTransactionTile extends StatelessWidget {
   final Map<String, dynamic> transaction;
   final int index;
+  final VoidCallback onTap;
 
-  const AnimatedTransactionTile({super.key, required this.transaction, required this.index});
+  const AnimatedTransactionTile({
+    super.key,
+    required this.transaction,
+    required this.index,
+    required this.onTap,
+  });
 
   String _format(num amount, String curr) {
     final sym = curr.toUpperCase() == 'PEN' ? 'S/' : '\$';
@@ -16,7 +22,8 @@ class AnimatedTransactionTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isIncome = transaction['type'] == 'INCOME';
-    final isHome = transaction['isHousehold'] == true;
+    final isHome =
+        transaction['isHousehold'] == true || transaction['isHousehold'] == 1;
     final color = isIncome ? AppColors.pastelMint : AppColors.pastelCoral;
 
     return TweenAnimationBuilder<double>(
@@ -31,49 +38,93 @@ class AnimatedTransactionTile extends StatelessWidget {
       },
       child: Card(
         margin: const EdgeInsets.only(bottom: 10),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          child: Row(
-            children: [
-              CircleAvatar(
-                radius: 20,
-                backgroundColor: color.withOpacity(0.18),
-                child: Icon(isIncome ? Icons.arrow_downward : Icons.arrow_upward, color: color, size: 18),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(transaction['category'] ?? 'General', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                        if (isHome) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(color: AppColors.pastelLavender.withOpacity(0.2), borderRadius: BorderRadius.circular(6)),
-                            child: const Text('Hogar', style: TextStyle(color: AppColors.pastelLavender, fontSize: 9, fontWeight: FontWeight.bold)),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Row(
+              children: [
+                CircleAvatar(
+                  radius: 20,
+                  backgroundColor: color.withOpacity(0.18),
+                  child: Icon(
+                    isIncome ? Icons.arrow_downward : Icons.arrow_upward,
+                    color: color,
+                    size: 18,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            transaction['category'] ?? 'General',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14,
+                            ),
                           ),
+                          if (isHome) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.pastelLavender.withOpacity(
+                                  0.2,
+                                ),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: const Text(
+                                'Hogar',
+                                style: TextStyle(
+                                  color: AppColors.pastelLavender,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${transaction['description'] ?? ''} • ${transaction['paidBy']}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.grey,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      '${isIncome ? '+' : '-'}${_format(transaction['amount'], transaction['currency'] ?? 'PEN')}',
+                      style: TextStyle(
+                        color: color,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 14,
+                      ),
                     ),
-                    const SizedBox(height: 2),
-                    Text('${transaction['description'] ?? ''} • ${transaction['paidBy']}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                    Text(
+                      transaction['date'],
+                      style: const TextStyle(fontSize: 10, color: Colors.grey),
+                    ),
                   ],
                 ),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    '${isIncome ? '+' : '-'}${_format(transaction['amount'], transaction['currency'] ?? 'PEN')}',
-                    style: TextStyle(color: color, fontWeight: FontWeight.w800, fontSize: 14),
-                  ),
-                  Text(transaction['date'], style: const TextStyle(fontSize: 10, color: Colors.grey)),
-                ],
-              ),
-            ],
+                const SizedBox(width: 4),
+                const Icon(Icons.chevron_right, color: Colors.grey, size: 20),
+              ],
+            ),
           ),
         ),
       ),
