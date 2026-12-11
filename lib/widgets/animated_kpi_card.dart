@@ -7,6 +7,7 @@ class AnimatedKpiCard extends StatelessWidget {
   final Color color;
   final IconData icon;
   final int index;
+  final String? displayAmount;
 
   const AnimatedKpiCard({
     super.key,
@@ -15,6 +16,7 @@ class AnimatedKpiCard extends StatelessWidget {
     required this.color,
     required this.icon,
     this.index = 0,
+    this.displayAmount,
   });
 
   String _format(num? val) {
@@ -50,16 +52,40 @@ class AnimatedKpiCard extends StatelessWidget {
               children: [
                 Container(
                   padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(color: color.withOpacity(0.2), shape: BoxShape.circle),
+                  decoration: BoxDecoration(
+                    color: color.withOpacity(0.2),
+                    shape: BoxShape.circle,
+                  ),
                   child: Icon(icon, color: color, size: 18),
                 ),
-                Container(width: 6, height: 6, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: color,
+                    shape: BoxShape.circle,
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 14),
-            Text(title, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.grey)),
+            Text(
+              title,
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: Colors.grey,
+              ),
+            ),
             const SizedBox(height: 4),
-            Text(_format(amount), style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: color)),
+            Text(
+              displayAmount ?? _format(amount),
+              style: TextStyle(
+                fontSize: displayAmount == null ? 16 : 13,
+                fontWeight: FontWeight.w800,
+                color: color,
+              ),
+            ),
           ],
         ),
       ),

@@ -59,6 +59,19 @@ class _AnimatedBankCardState extends State<AnimatedBankCard>
     final accountType = a['type'] as String? ?? 'Banco';
     final isTC = accountType.toLowerCase().contains('crédito');
     final isShared = a['isShared'] == true || a['isShared'] == 1;
+    final normalizedType = accountType.toLowerCase();
+    final IconData? accountIcon = normalizedType.contains('efectivo')
+        ? Icons.payments_outlined
+        : normalizedType.contains('ahorro') ||
+              normalizedType.contains('alcanc')
+        ? Icons.savings_outlined
+        : normalizedType.contains('billetera')
+        ? Icons.account_balance_wallet_outlined
+        : null;
+    final availableForUse =
+        a['availableForUse'] == null ||
+        a['availableForUse'] == true ||
+        a['availableForUse'] == 1;
 
     final gradient = isTC
         ? const LinearGradient(
@@ -210,43 +223,75 @@ class _AnimatedBankCardState extends State<AnimatedBankCard>
                         ],
                       ),
 
-                      // Chip EMV & Contactless
-                      Row(
-                        children: [
-                          Container(
-                            width: 36,
-                            height: 26,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFFFD166),
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: Colors.white38),
+                      if (accountIcon != null)
+                        Row(
+                          children: [
+                            CircleAvatar(
+                              radius: 21,
+                              backgroundColor: Colors.white.withValues(
+                                alpha: 0.18,
+                              ),
+                              child: Icon(
+                                accountIcon,
+                                color: Colors.white,
+                                size: 23,
+                              ),
                             ),
-                            child: Center(
-                              child: Container(
-                                width: 24,
-                                height: 15,
-                                decoration: BoxDecoration(
-                                  border: Border.all(color: Colors.black26),
-                                  borderRadius: BorderRadius.circular(3),
+                            const SizedBox(width: 10),
+                            Text(
+                              accountType.toUpperCase(),
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 0.6,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        )
+                      else
+                        Row(
+                          children: [
+                            Container(
+                              width: 36,
+                              height: 26,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFFD166),
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: Colors.white38),
+                              ),
+                              child: Center(
+                                child: Container(
+                                  width: 24,
+                                  height: 15,
+                                  decoration: BoxDecoration(
+                                    border: Border.all(color: Colors.black26),
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 10),
-                          const Icon(
-                            Icons.wifi,
-                            color: Colors.white70,
-                            size: 20,
-                          ),
-                        ],
-                      ),
+                            const SizedBox(width: 10),
+                            const Icon(
+                              Icons.wifi,
+                              color: Colors.white70,
+                              size: 20,
+                            ),
+                          ],
+                        ),
 
                       // Saldo
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            isTC ? 'LÍNEA DISPONIBLE' : 'SALDO DISPONIBLE',
+                            isTC
+                                ? 'LÍNEA DISPONIBLE'
+                                : availableForUse
+                                ? 'SALDO DISPONIBLE'
+                                : 'AHORRO RESERVADO',
                             style: const TextStyle(
                               color: Colors.white70,
                               fontSize: 10,

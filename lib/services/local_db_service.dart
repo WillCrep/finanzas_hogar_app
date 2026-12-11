@@ -5,6 +5,8 @@ import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'automatic_payment_schedule.dart';
+import 'exchange_rate_service.dart';
+import 'household_debt_service.dart';
 
 class LocalDbService {
   static Database? _db;
@@ -34,6 +36,7 @@ class LocalDbService {
     (2, 'Tarjeta de Débito'),
     (3, 'Tarjeta de Crédito'),
     (4, 'Cuenta de Ahorros'),
+    (5, 'Billetera Digital'),
   ];
 
   static String _newStableId() {
@@ -63,16 +66,20 @@ class LocalDbService {
     final database = await db;
     await database.rawQuery('PRAGMA wal_checkpoint(FULL)');
     final source = File(await databaseFilePath);
-    if (!await source.exists()) throw StateError('No se encontró la base de datos local.');
+    if (!await source.exists())
+      throw StateError('No se encontró la base de datos local.');
     return source;
   }
 
   static Future<void> importDatabaseBytes(List<int> bytes) async {
-    if (bytes.isEmpty) throw ArgumentError('El archivo seleccionado está vacío.');
+    if (bytes.isEmpty)
+      throw ArgumentError('El archivo seleccionado está vacío.');
     const sqliteHeader = 'SQLite format 3\u0000';
     final header = String.fromCharCodes(bytes.take(sqliteHeader.length));
     if (header != sqliteHeader) {
-      throw ArgumentError('El archivo seleccionado no parece ser una base de datos SQLite válida.');
+      throw ArgumentError(
+        'El archivo seleccionado no parece ser una base de datos SQLite válida.',
+      );
     }
     final current = _db;
     if (current != null) {
@@ -90,7 +97,7 @@ class LocalDbService {
 
     return await openDatabase(
       path,
-      version: 18,
+      version: 27,
       onCreate: (db, version) async {
         // 1. Cuentas
         await db.execute('''
@@ -106,7 +113,11 @@ class LocalDbService {
             statementDay INTEGER,
             paymentDueDay INTEGER,
             installmentInterestRate REAL DEFAULT 0,
+            installmentTea REAL NOT NULL DEFAULT 0,
+            minimumPaymentPercentage REAL DEFAULT 0,
             accountTypeId INTEGER,
+            multiCurrency INTEGER NOT NULL DEFAULT 0,
+            availableForUse INTEGER NOT NULL DEFAULT 1,
             is_synced INTEGER DEFAULT 1
           )
         ''');
@@ -154,15 +165,26 @@ class LocalDbService {
             memberId TEXT,
             currency TEXT DEFAULT 'PEN',
             isHousehold INTEGER DEFAULT 0,
+            isHouseholdShared INTEGER NOT NULL DEFAULT 0,
             itemsJson TEXT,
             installmentPlanId TEXT,
             installmentTotal INTEGER,
             installmentPaid INTEGER DEFAULT 0,
             installmentAmount REAL,
+            installmentOriginalAmount REAL,
+            installmentCurrency TEXT,
             installmentStartDate TEXT,
             transactionMethod TEXT,
             transferId TEXT,
             transferAccountId INTEGER,
+            accountAmount REAL,
+            exchangeRate REAL,
+            exchangeRateSource TEXT,
+            exchangeRateProvider TEXT,
+            exchangeRateDate TEXT,
+            subscriptionId INTEGER,
+            subscriptionDueDate TEXT,
+            reimbursementDebtId INTEGER,
             is_synced INTEGER DEFAULT 0
           )
         ''');
@@ -177,6 +199,8 @@ class LocalDbService {
             purchasePrice REAL NOT NULL,
             currentEstimatedValue REAL NOT NULL,
             roomLocation TEXT,
+            categoriesJson TEXT,
+            customCategory TEXT,
             warrantyExpirationDate TEXT,
             isShared INTEGER DEFAULT 0,
             is_synced INTEGER DEFAULT 0
@@ -215,6 +239,7 @@ class LocalDbService {
             targetAmount REAL NOT NULL,
             currentSavedAmount REAL NOT NULL,
             currency TEXT DEFAULT 'PEN',
+            accountIds TEXT,
             isShared INTEGER DEFAULT 0,
             is_synced INTEGER DEFAULT 0
           )
@@ -290,40 +315,162 @@ class LocalDbService {
           );
         }
         if (oldVersion < 10) {
-          await db.execute('ALTER TABLE transactions ADD COLUMN installmentPlanId TEXT');
-          await db.execute('ALTER TABLE transactions ADD COLUMN installmentTotal INTEGER');
-          await db.execute('ALTER TABLE transactions ADD COLUMN installmentPaid INTEGER DEFAULT 0');
-          await db.execute('ALTER TABLE transactions ADD COLUMN installmentAmount REAL');
-          await db.execute('ALTER TABLE transactions ADD COLUMN installmentStartDate TEXT');
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentPlanId TEXT',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentTotal INTEGER',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentPaid INTEGER DEFAULT 0',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentAmount REAL',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentStartDate TEXT',
+          );
         }
         if (oldVersion < 11) {
-          await db.execute('ALTER TABLE accounts ADD COLUMN statementDay INTEGER');
-          await db.execute('ALTER TABLE accounts ADD COLUMN paymentDueDay INTEGER');
+          await db.execute(
+            'ALTER TABLE accounts ADD COLUMN statementDay INTEGER',
+          );
+          await db.execute(
+            'ALTER TABLE accounts ADD COLUMN paymentDueDay INTEGER',
+          );
         }
         if (oldVersion < 12) {
-          await db.execute('ALTER TABLE transactions ADD COLUMN transactionMethod TEXT');
-          await db.execute('ALTER TABLE transactions ADD COLUMN transferId TEXT');
-          await db.execute('ALTER TABLE transactions ADD COLUMN transferAccountId INTEGER');
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN transactionMethod TEXT',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN transferId TEXT',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN transferAccountId INTEGER',
+          );
         }
         if (oldVersion < 13) {
-          await db.execute('ALTER TABLE accounts ADD COLUMN installmentInterestRate REAL DEFAULT 0');
+          await db.execute(
+            'ALTER TABLE accounts ADD COLUMN installmentInterestRate REAL DEFAULT 0',
+          );
         }
         if (oldVersion < 14) {
           await _createExtendedFinanceTables(db);
         }
         if (oldVersion < 15) {
           await db.execute('ALTER TABLE transactions ADD COLUMN latitude REAL');
-          await db.execute('ALTER TABLE transactions ADD COLUMN longitude REAL');
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN longitude REAL',
+          );
         }
         if (oldVersion < 16) {
-          await db.execute('ALTER TABLE subscriptions ADD COLUMN reminderEnabled INTEGER NOT NULL DEFAULT 1');
-          await db.execute('ALTER TABLE subscriptions ADD COLUMN reminderDaysBefore INTEGER NOT NULL DEFAULT 5');
+          await db.execute(
+            'ALTER TABLE subscriptions ADD COLUMN reminderEnabled INTEGER NOT NULL DEFAULT 1',
+          );
+          await db.execute(
+            'ALTER TABLE subscriptions ADD COLUMN reminderDaysBefore INTEGER NOT NULL DEFAULT 5',
+          );
         }
         if (oldVersion < 17) {
-          await db.execute("ALTER TABLE subscriptions ADD COLUMN amountType TEXT NOT NULL DEFAULT 'FIXED'");
+          await db.execute(
+            "ALTER TABLE subscriptions ADD COLUMN amountType TEXT NOT NULL DEFAULT 'FIXED'",
+          );
         }
         if (oldVersion < 18) {
           await _createAttachmentTable(db);
+        }
+        if (oldVersion < 19) {
+          await db.execute(
+            'ALTER TABLE accounts ADD COLUMN multiCurrency INTEGER NOT NULL DEFAULT 0',
+          );
+          await db.execute(
+            'ALTER TABLE accounts ADD COLUMN availableForUse INTEGER NOT NULL DEFAULT 1',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN accountAmount REAL',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN exchangeRate REAL',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN exchangeRateSource TEXT',
+          );
+          await db.execute('ALTER TABLE assets ADD COLUMN categoriesJson TEXT');
+          await db.execute('ALTER TABLE assets ADD COLUMN customCategory TEXT');
+          await db.execute(
+            'ALTER TABLE savings_goals ADD COLUMN accountIds TEXT',
+          );
+          await _insertDefaultAccountTypes(db);
+          await db.execute(
+            'UPDATE transactions SET accountAmount = amount WHERE accountAmount IS NULL',
+          );
+        }
+        if (oldVersion < 20) {
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentOriginalAmount REAL',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentCurrency TEXT',
+          );
+        }
+        if (oldVersion < 21) {
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN exchangeRateProvider TEXT',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN exchangeRateDate TEXT',
+          );
+        }
+        if (oldVersion < 22) {
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS card_payment_schedules (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              accountId INTEGER NOT NULL,
+              billingMonth TEXT NOT NULL,
+              statementDate TEXT NOT NULL,
+              paymentDueDate TEXT,
+              is_synced INTEGER NOT NULL DEFAULT 0,
+              UNIQUE(accountId, billingMonth)
+            )
+          ''');
+        }
+        if (oldVersion < 23) {
+          await db.execute(
+            'ALTER TABLE accounts ADD COLUMN minimumPaymentPercentage REAL DEFAULT 0',
+          );
+          await db.execute(
+            'ALTER TABLE card_payment_schedules ADD COLUMN minimumPaymentAmount REAL',
+          );
+        }
+        if (oldVersion < 24) {
+          await db.execute(
+            'ALTER TABLE accounts ADD COLUMN installmentTea REAL NOT NULL DEFAULT 0',
+          );
+        }
+        if (oldVersion < 25) {
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN subscriptionId INTEGER',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN subscriptionDueDate TEXT',
+          );
+        }
+        if (oldVersion < 26) {
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN reimbursementDebtId INTEGER',
+          );
+          await db.execute(
+            'ALTER TABLE personal_debts ADD COLUMN expenseTransactionId INTEGER',
+          );
+        }
+        if (oldVersion < 27) {
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN isHouseholdShared INTEGER NOT NULL DEFAULT 0',
+          );
+          await db.execute(
+            'UPDATE transactions SET isHouseholdShared = 1 WHERE isHousehold = 1',
+          );
         }
       },
     );
@@ -387,6 +534,18 @@ class LocalDbService {
 
   static Future<void> _createExtendedFinanceTables(DatabaseExecutor db) async {
     await db.execute('''
+      CREATE TABLE IF NOT EXISTS card_payment_schedules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        accountId INTEGER NOT NULL,
+        billingMonth TEXT NOT NULL,
+        statementDate TEXT NOT NULL,
+        paymentDueDate TEXT,
+        minimumPaymentAmount REAL,
+        is_synced INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(accountId, billingMonth)
+      )
+    ''');
+    await db.execute('''
       CREATE TABLE IF NOT EXISTS transaction_methods (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
@@ -402,6 +561,7 @@ class LocalDbService {
         direction TEXT NOT NULL,
         creditorName TEXT,
         accountId INTEGER,
+        expenseTransactionId INTEGER,
         amount REAL NOT NULL,
         paidAmount REAL NOT NULL DEFAULT 0,
         currency TEXT NOT NULL DEFAULT 'PEN',
@@ -529,6 +689,7 @@ class LocalDbService {
     required String householdId,
     required String memberId,
     required String paidBy,
+    bool isHouseholdShared = false,
     String? storeName,
     String? locationAddress,
     double? latitude,
@@ -540,12 +701,36 @@ class LocalDbService {
     int? installmentTotal,
     int installmentPaid = 0,
     double? installmentAmount,
+    double? installmentOriginalAmount,
+    String? installmentCurrency,
     String? installmentStartDate,
     String? transactionMethod,
     String? transferId,
     int? transferAccountId,
+    double? accountAmount,
+    double? exchangeRate,
+    String? exchangeRateSource,
+    String? exchangeRateProvider,
+    String? exchangeRateDate,
+    int? subscriptionId,
+    String? subscriptionDueDate,
+    String? reimbursementPerson,
+    double? reimbursementAmount,
+    String? reimbursementCurrency,
   }) async {
     final client = await db;
+    final balanceAmount = accountAmount ?? amount;
+    if (reimbursementPerson != null &&
+        (type != 'EXPENSE' ||
+            isHouseholdExpense ||
+            reimbursementPerson.trim().isEmpty ||
+            reimbursementAmount == null ||
+            !reimbursementAmount.isFinite ||
+            reimbursementAmount <= 0 ||
+            reimbursementAmount > balanceAmount ||
+            reimbursementCurrency == null)) {
+      throw ArgumentError('Los datos del reembolso no son válidos.');
+    }
     return client.transaction((txn) async {
       final id = await txn.insert('transactions', {
         'accountId': accountId,
@@ -565,19 +750,35 @@ class LocalDbService {
         'memberId': memberId,
         'currency': currency,
         'isHousehold': isHouseholdExpense ? 1 : 0,
+        'isHouseholdShared':
+            isHouseholdExpense && type == 'EXPENSE' && isHouseholdShared
+            ? 1
+            : 0,
         'itemsJson': items != null ? jsonEncode(items) : null,
         'installmentPlanId': installmentPlanId,
         'installmentTotal': installmentTotal,
         'installmentPaid': installmentPaid,
         'installmentAmount': installmentAmount,
+        'installmentOriginalAmount': installmentOriginalAmount,
+        'installmentCurrency': installmentCurrency,
         'installmentStartDate': installmentStartDate,
         'transactionMethod': transactionMethod,
         'transferId': transferId,
         'transferAccountId': transferAccountId,
+        'accountAmount': balanceAmount,
+        'exchangeRate': exchangeRate,
+        'exchangeRateSource': exchangeRateSource,
+        'exchangeRateProvider': exchangeRateProvider,
+        'exchangeRateDate': exchangeRateDate,
+        'subscriptionId': subscriptionId,
+        'subscriptionDueDate': subscriptionDueDate,
         'is_synced': 0,
       });
 
-      if (isHouseholdExpense && type == 'EXPENSE' && householdShares != null) {
+      if (isHouseholdExpense &&
+          isHouseholdShared &&
+          type == 'EXPENSE' &&
+          householdShares != null) {
         for (final share in householdShares) {
           await txn.insert('household_expense_shares', {
             'transactionId': id,
@@ -589,7 +790,24 @@ class LocalDbService {
         }
       }
 
-      final modifier = type == 'INCOME' ? amount : -amount;
+      if (reimbursementPerson != null) {
+        await txn.insert('personal_debts', {
+          'title': description.trim().isEmpty
+              ? categoryName
+              : description.trim(),
+          'direction': 'FROM_THIRD_PARTY',
+          'creditorName': reimbursementPerson.trim(),
+          'accountId': accountId,
+          'expenseTransactionId': id,
+          'amount': reimbursementAmount,
+          'paidAmount': 0,
+          'currency': reimbursementCurrency,
+          'status': 'OPEN',
+          'is_synced': 0,
+        });
+      }
+
+      final modifier = type == 'INCOME' ? balanceAmount : -balanceAmount;
       final updatedAccounts = await txn.rawUpdate(
         'UPDATE accounts SET balance = balance + ? WHERE id = ?',
         [modifier, accountId],
@@ -598,81 +816,806 @@ class LocalDbService {
         throw StateError('No existe la cuenta local $accountId.');
       }
 
+      if (type == 'EXPENSE' &&
+          subscriptionId != null &&
+          subscriptionDueDate != null) {
+        await _advanceSubscriptionSchedule(
+          txn,
+          subscriptionId,
+          subscriptionDueDate,
+        );
+      }
+
       return id;
     });
   }
 
-  static Future<List<Map<String, dynamic>>> getLocalTransactionMethods({String? type}) async {
+  static Future<int> updateLocalTransaction({
+    required int id,
+    required int accountId,
+    required String accountName,
+    required int? categoryId,
+    required String categoryName,
+    required String type,
+    required String date,
+    required String description,
+    required bool isHouseholdExpense,
+    required bool isHouseholdShared,
+    required String householdId,
+    required String memberId,
+    required String paidBy,
+    required String currency,
+    required double accountAmount,
+    required double? exchangeRate,
+    required String exchangeRateSource,
+    String? exchangeRateProvider,
+    String? exchangeRateDate,
+    required List<Map<String, dynamic>>? householdShares,
+    required List<Map<String, dynamic>>? items,
+    String? storeName,
+    String? locationAddress,
+    double? latitude,
+    double? longitude,
+    String? transactionMethod,
+    int? subscriptionId,
+    String? subscriptionDueDate,
+    String? reimbursementPerson,
+    double? reimbursementAmount,
+    String? reimbursementCurrency,
+  }) async {
     final client = await db;
-    if (type == null) return client.query('transaction_methods', orderBy: 'isDefault DESC, name COLLATE NOCASE');
-    return client.query('transaction_methods', where: 'appliesTo = ? OR appliesTo = ?', whereArgs: [type, 'BOTH'], orderBy: 'isDefault DESC, name COLLATE NOCASE');
+    return client.transaction((txn) async {
+      final matches = await txn.query(
+        'transactions',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (matches.isEmpty) throw StateError('No existe el movimiento $id.');
+      final old = matches.first;
+      if (old['transferId'] != null) {
+        throw StateError(
+          'Edita las transferencias desde el flujo de transferencias.',
+        );
+      }
+      if (old['type'] == 'REIMBURSEMENT') {
+        throw StateError('Los reembolsos se editan desde la deuda asociada.');
+      }
+
+      final linkedDebts = await txn.query(
+        'personal_debts',
+        where: 'expenseTransactionId = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      final linkedDebt = linkedDebts.isEmpty ? null : linkedDebts.first;
+      if (reimbursementPerson != null &&
+          (type != 'EXPENSE' ||
+              isHouseholdExpense ||
+              reimbursementPerson.trim().isEmpty ||
+              reimbursementAmount == null ||
+              !reimbursementAmount.isFinite ||
+              reimbursementAmount <= 0 ||
+              reimbursementAmount > accountAmount ||
+              reimbursementCurrency == null)) {
+        throw ArgumentError('Los datos del reembolso no son válidos.');
+      }
+      if (linkedDebt != null &&
+          reimbursementPerson == null &&
+          ((linkedDebt['paidAmount'] as num?) ?? 0) > 0) {
+        throw StateError(
+          'No se puede quitar el reembolso porque ya tiene pagos registrados.',
+        );
+      }
+      if (linkedDebt != null &&
+          reimbursementAmount != null &&
+          reimbursementAmount < ((linkedDebt['paidAmount'] as num?) ?? 0)) {
+        throw StateError(
+          'El monto del reembolso no puede ser menor que lo ya recibido.',
+        );
+      }
+
+      final oldAmount = (old['accountAmount'] as num? ?? old['amount'] as num)
+          .toDouble();
+      final oldModifier = old['type'] == 'INCOME' ? -oldAmount : oldAmount;
+      await txn.rawUpdate(
+        'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+        [oldModifier, old['accountId']],
+      );
+
+      final newAccount = await txn.query(
+        'accounts',
+        where: 'id = ?',
+        whereArgs: [accountId],
+        limit: 1,
+      );
+      if (newAccount.isEmpty)
+        throw StateError('No existe la cuenta $accountId.');
+
+      final updated = await txn.update(
+        'transactions',
+        {
+          'accountId': accountId,
+          'account': accountName,
+          'categoryId': categoryId,
+          'category': categoryName,
+          'type': type,
+          'date': date,
+          'description': description,
+          'storeName': storeName,
+          'locationAddress': locationAddress,
+          'latitude': latitude,
+          'longitude': longitude,
+          'paidBy': paidBy,
+          'householdId': isHouseholdExpense ? householdId : null,
+          'memberId': memberId,
+          'currency': currency,
+          'isHousehold': isHouseholdExpense ? 1 : 0,
+          'isHouseholdShared':
+              isHouseholdExpense && type == 'EXPENSE' && isHouseholdShared
+              ? 1
+              : 0,
+          'accountAmount': accountAmount,
+          'exchangeRate': exchangeRate,
+          'exchangeRateSource': exchangeRateSource,
+          'exchangeRateProvider': exchangeRateProvider,
+          'exchangeRateDate': exchangeRateDate,
+          'transactionMethod': transactionMethod,
+          'itemsJson': items == null ? null : jsonEncode(items),
+          'subscriptionId': subscriptionId,
+          'subscriptionDueDate': subscriptionDueDate,
+          'is_synced': 0,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+
+      await txn.rawUpdate(
+        'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+        [type == 'INCOME' ? accountAmount : -accountAmount, accountId],
+      );
+      await txn.delete(
+        'household_expense_shares',
+        where: 'transactionId = ?',
+        whereArgs: [id],
+      );
+      if (isHouseholdExpense &&
+          isHouseholdShared &&
+          type == 'EXPENSE' &&
+          householdShares != null) {
+        for (final share in householdShares) {
+          await txn.insert('household_expense_shares', {
+            'transactionId': id,
+            'householdId': householdId,
+            'memberId': share['memberId'],
+            'amount': share['amount'],
+            'is_synced': 0,
+          });
+        }
+      }
+      if (linkedDebt != null) {
+        if (reimbursementPerson == null) {
+          await txn.delete(
+            'personal_debts',
+            where: 'id = ?',
+            whereArgs: [linkedDebt['id']],
+          );
+        } else {
+          await txn.update(
+            'personal_debts',
+            {
+              'title': description.trim().isEmpty
+                  ? categoryName
+                  : description.trim(),
+              'creditorName': reimbursementPerson.trim(),
+              'accountId': accountId,
+              'amount': reimbursementAmount,
+              'currency': reimbursementCurrency,
+              'status':
+                  reimbursementAmount ==
+                      ((linkedDebt['paidAmount'] as num?) ?? 0)
+                  ? 'PAID'
+                  : 'OPEN',
+              'is_synced': 0,
+            },
+            where: 'id = ?',
+            whereArgs: [linkedDebt['id']],
+          );
+        }
+      } else if (reimbursementPerson != null) {
+        await txn.insert('personal_debts', {
+          'title': description.trim().isEmpty
+              ? categoryName
+              : description.trim(),
+          'direction': 'FROM_THIRD_PARTY',
+          'creditorName': reimbursementPerson.trim(),
+          'accountId': accountId,
+          'expenseTransactionId': id,
+          'amount': reimbursementAmount,
+          'paidAmount': 0,
+          'currency': reimbursementCurrency,
+          'status': 'OPEN',
+          'is_synced': 0,
+        });
+      }
+      return updated;
+    });
   }
 
-  static Future<int> insertLocalTransactionMethod({required String name, required String appliesTo}) async {
+  static Future<Map<String, dynamic>?> getLocalPersonalDebtForTransaction(
+    int transactionId,
+  ) async {
     final client = await db;
-    return client.insert('transaction_methods', {'name': name.trim(), 'appliesTo': appliesTo, 'isDefault': 0, 'is_synced': 0});
+    final debts = await client.query(
+      'personal_debts',
+      where: 'expenseTransactionId = ?',
+      whereArgs: [transactionId],
+      limit: 1,
+    );
+    return debts.isEmpty ? null : debts.first;
+  }
+
+  static Future<int> recordPersonalDebtPayment({
+    required int debtId,
+    required int accountId,
+    required String accountName,
+    required double amount,
+    required String date,
+    required String memberId,
+    required String paidBy,
+  }) async {
+    if (!amount.isFinite || amount <= 0) {
+      throw ArgumentError('El monto del pago debe ser mayor que cero.');
+    }
+    final client = await db;
+    return client.transaction((txn) async {
+      final debts = await txn.query(
+        'personal_debts',
+        where: 'id = ?',
+        whereArgs: [debtId],
+        limit: 1,
+      );
+      if (debts.isEmpty) throw StateError('No existe la deuda $debtId.');
+      final debt = debts.first;
+      if (debt['direction'] != 'FROM_THIRD_PARTY') {
+        throw StateError('La deuda no corresponde a un reembolso recibido.');
+      }
+      final total = (debt['amount'] as num).toDouble();
+      final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+      if (amount > total - paid + 0.005) {
+        throw ArgumentError('El pago supera el saldo pendiente.');
+      }
+      final currency = debt['currency'] as String? ?? 'PEN';
+      final accountRows = await txn.query(
+        'accounts',
+        where: 'id = ?',
+        whereArgs: [accountId],
+        limit: 1,
+      );
+      if (accountRows.isEmpty)
+        throw StateError('No existe la cuenta $accountId.');
+      if ((accountRows.first['currency'] as String? ?? 'PEN') != currency) {
+        throw ArgumentError('La cuenta debe usar la moneda de la deuda.');
+      }
+
+      final transactionId = await txn.insert('transactions', {
+        'accountId': accountId,
+        'category': 'Reembolso',
+        'account': accountName,
+        'amount': amount,
+        'type': 'REIMBURSEMENT',
+        'date': date,
+        'description':
+            'Reembolso de ${debt['title']} • ${debt['creditorName']}',
+        'paidBy': paidBy,
+        'memberId': memberId,
+        'currency': currency,
+        'isHousehold': 0,
+        'accountAmount': amount,
+        'reimbursementDebtId': debtId,
+        'is_synced': 0,
+      });
+      final updatedBalance = await txn.rawUpdate(
+        'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+        [amount, accountId],
+      );
+      if (updatedBalance == 0) {
+        throw StateError('No existe la cuenta local $accountId.');
+      }
+      final newPaid = (paid + amount).clamp(0, total).toDouble();
+      await txn.update(
+        'personal_debts',
+        {
+          'paidAmount': newPaid,
+          'status': newPaid >= total - 0.005 ? 'PAID' : 'OPEN',
+          'is_synced': 0,
+        },
+        where: 'id = ?',
+        whereArgs: [debtId],
+      );
+      return transactionId;
+    });
+  }
+
+  static Future<int> linkExistingExpenseToSubscription({
+    required int transactionId,
+    required int subscriptionId,
+    required String dueDate,
+  }) async {
+    final client = await db;
+    return client.transaction((txn) async {
+      final transactions = await txn.query(
+        'transactions',
+        columns: ['type', 'subscriptionId', 'transferId'],
+        where: 'id = ?',
+        whereArgs: [transactionId],
+        limit: 1,
+      );
+      if (transactions.isEmpty) {
+        throw StateError('No existe el gasto local $transactionId.');
+      }
+
+      final transaction = transactions.first;
+      if (transaction['type'] != 'EXPENSE' ||
+          transaction['transferId'] != null) {
+        throw StateError(
+          'Solo se pueden vincular gastos que no sean transferencias.',
+        );
+      }
+      if (transaction['subscriptionId'] != null) {
+        throw StateError('Este gasto ya está vinculado a una suscripción.');
+      }
+      if (await _hasSubscriptionPayment(txn, subscriptionId, dueDate)) {
+        throw StateError('Este vencimiento ya tiene un pago vinculado.');
+      }
+
+      final updated = await txn.update(
+        'transactions',
+        {
+          'subscriptionId': subscriptionId,
+          'subscriptionDueDate': dueDate,
+          'is_synced': 0,
+        },
+        where: 'id = ? AND subscriptionId IS NULL',
+        whereArgs: [transactionId],
+      );
+      if (updated == 0) {
+        throw StateError('El gasto ya no está disponible para vincular.');
+      }
+
+      await _advanceSubscriptionSchedule(txn, subscriptionId, dueDate);
+      return updated;
+    });
+  }
+
+  static Future<int> deleteLocalTransaction(int id) async {
+    final client = await db;
+    return client.transaction((txn) async {
+      final selected = await txn.query(
+        'transactions',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (selected.isEmpty) return 0;
+      final transaction = selected.first;
+      if (transaction['type'] == 'REIMBURSEMENT') {
+        final debtId = transaction['reimbursementDebtId'] as int?;
+        if (debtId != null) {
+          final debts = await txn.query(
+            'personal_debts',
+            where: 'id = ?',
+            whereArgs: [debtId],
+            limit: 1,
+          );
+          if (debts.isNotEmpty) {
+            final debt = debts.first;
+            final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+            final amount =
+                (transaction['accountAmount'] as num? ??
+                        transaction['amount'] as num)
+                    .toDouble();
+            final newPaid = (paid - amount).clamp(0, double.infinity);
+            await txn.update(
+              'personal_debts',
+              {
+                'paidAmount': newPaid,
+                'status': newPaid >= (debt['amount'] as num).toDouble()
+                    ? 'PAID'
+                    : 'OPEN',
+                'is_synced': 0,
+              },
+              where: 'id = ?',
+              whereArgs: [debtId],
+            );
+          }
+        }
+      }
+      final expenseDebt = await txn.query(
+        'personal_debts',
+        where: 'expenseTransactionId = ?',
+        whereArgs: [id],
+      );
+      for (final debt in expenseDebt) {
+        if (((debt['paidAmount'] as num?) ?? 0) <= 0) {
+          await txn.delete(
+            'personal_debts',
+            where: 'id = ?',
+            whereArgs: [debt['id']],
+          );
+        } else {
+          await txn.update(
+            'personal_debts',
+            {'expenseTransactionId': null, 'is_synced': 0},
+            where: 'id = ?',
+            whereArgs: [debt['id']],
+          );
+        }
+      }
+      final subscriptionId = transaction['subscriptionId'] as int?;
+      final subscriptionDueDate = transaction['subscriptionDueDate'] as String?;
+      if (transaction['type'] == 'EXPENSE' &&
+          subscriptionId != null &&
+          subscriptionDueDate != null) {
+        final linkedSubscription = await txn.query(
+          'subscriptions',
+          columns: ['nextAutomaticDate'],
+          where: 'id = ?',
+          whereArgs: [subscriptionId],
+          limit: 1,
+        );
+        if (linkedSubscription.isNotEmpty) {
+          final nextAutomaticDate =
+              linkedSubscription.first['nextAutomaticDate'] as String?;
+          if (nextAutomaticDate == null ||
+              nextAutomaticDate.compareTo(subscriptionDueDate) > 0) {
+            await txn.update(
+              'subscriptions',
+              {'nextAutomaticDate': subscriptionDueDate, 'is_synced': 0},
+              where: 'id = ?',
+              whereArgs: [subscriptionId],
+            );
+          }
+        }
+      }
+      final ids = <int>{id};
+      final transferId = transaction['transferId'] as String?;
+      if (transferId != null) {
+        final transferRows = await txn.query(
+          'transactions',
+          columns: ['id'],
+          where: 'transferId = ?',
+          whereArgs: [transferId],
+        );
+        ids.addAll(transferRows.map((row) => row['id'] as int));
+      }
+      final installmentPlanId = transaction['installmentPlanId'] as String?;
+      if (transaction['type'] == 'EXPENSE' && installmentPlanId != null) {
+        final installmentRows = await txn.query(
+          'transactions',
+          columns: ['id'],
+          where: 'installmentPlanId = ?',
+          whereArgs: [installmentPlanId],
+        );
+        ids.addAll(installmentRows.map((row) => row['id'] as int));
+      }
+      final settlements = await txn.query(
+        'household_settlements',
+        where: 'expenseTransactionId = ? OR incomeTransactionId = ?',
+        whereArgs: [id, id],
+      );
+      for (final settlement in settlements) {
+        for (final key in ['expenseTransactionId', 'incomeTransactionId']) {
+          final linkedId = settlement[key] as int?;
+          if (linkedId != null) ids.add(linkedId);
+        }
+        await txn.delete(
+          'household_settlements',
+          where: 'id = ?',
+          whereArgs: [settlement['id']],
+        );
+      }
+      final rows = <Map<String, dynamic>>[];
+      for (final transactionId in ids) {
+        final linked = await txn.query(
+          'transactions',
+          where: 'id = ?',
+          whereArgs: [transactionId],
+          limit: 1,
+        );
+        if (linked.isNotEmpty) rows.add(linked.first);
+      }
+      for (final row in rows) {
+        final amount = (row['accountAmount'] as num? ?? row['amount'] as num)
+            .toDouble();
+        final reversal =
+            row['type'] == 'INCOME' || row['type'] == 'REIMBURSEMENT'
+            ? -amount
+            : amount;
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+          [reversal, row['accountId']],
+        );
+        await txn.delete(
+          'household_expense_shares',
+          where: 'transactionId = ?',
+          whereArgs: [row['id']],
+        );
+        await txn.delete(
+          'attachments',
+          where: 'entityType = ? AND entityId = ?',
+          whereArgs: ['TRANSACTION', row['id']],
+        );
+      }
+      for (final transactionId in ids) {
+        await txn.delete(
+          'transactions',
+          where: 'id = ?',
+          whereArgs: [transactionId],
+        );
+      }
+      return rows.length;
+    });
+  }
+
+  static Future<List<Map<String, dynamic>>> getLocalTransactionMethods({
+    String? type,
+  }) async {
+    final client = await db;
+    if (type == null)
+      return client.query(
+        'transaction_methods',
+        orderBy: 'isDefault DESC, name COLLATE NOCASE',
+      );
+    return client.query(
+      'transaction_methods',
+      where: 'appliesTo = ? OR appliesTo = ?',
+      whereArgs: [type, 'BOTH'],
+      orderBy: 'isDefault DESC, name COLLATE NOCASE',
+    );
+  }
+
+  static Future<int> insertLocalTransactionMethod({
+    required String name,
+    required String appliesTo,
+  }) async {
+    final client = await db;
+    final normalizedName = name.trim();
+    final existing = await client.query(
+      'transaction_methods',
+      where: 'LOWER(name) = LOWER(?)',
+      whereArgs: [normalizedName],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) {
+      throw StateError('Ya existe un tipo de transacción con ese nombre.');
+    }
+    return client.insert('transaction_methods', {
+      'name': normalizedName,
+      'appliesTo': appliesTo,
+      'isDefault': 0,
+      'is_synced': 0,
+    });
+  }
+
+  static Future<int> deleteLocalTransactionMethod(int id) async {
+    final client = await db;
+    final method = await client.query(
+      'transaction_methods',
+      columns: ['isDefault'],
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (method.isEmpty || method.first['isDefault'] == 1) return 0;
+    return client.delete(
+      'transaction_methods',
+      where: 'id = ?',
+      whereArgs: [id],
+    );
   }
 
   static Future<int> insertLocalTransfer({
     required int fromAccountId,
     required int toAccountId,
     required double amount,
+    required double fromAccountAmount,
+    required double toAccountAmount,
     required String date,
     required String description,
     required String householdId,
     required String memberId,
     required String paidBy,
     String currency = 'PEN',
+    String exchangeRateSource = 'MANUAL',
+    String? exchangeRateProvider,
+    String? exchangeRateDate,
   }) async {
-    if (fromAccountId == toAccountId) throw ArgumentError('Las cuentas de origen y destino deben ser distintas.');
+    if (fromAccountId == toAccountId) {
+      throw ArgumentError(
+        'Las cuentas de origen y destino deben ser distintas.',
+      );
+    }
+    if (!amount.isFinite ||
+        amount <= 0 ||
+        !fromAccountAmount.isFinite ||
+        fromAccountAmount <= 0 ||
+        !toAccountAmount.isFinite ||
+        toAccountAmount <= 0) {
+      throw ArgumentError('Los montos de la transferencia deben ser válidos.');
+    }
     final client = await db;
     final transferId = _newStableId();
     return client.transaction((txn) async {
-      final accounts = await txn.query('accounts', where: 'id IN (?, ?)', whereArgs: [fromAccountId, toAccountId]);
-      if (accounts.length != 2) throw StateError('No se encontraron ambas cuentas.');
+      final accounts = await txn.query(
+        'accounts',
+        where: 'id IN (?, ?)',
+        whereArgs: [fromAccountId, toAccountId],
+      );
+      if (accounts.length != 2)
+        throw StateError('No se encontraron ambas cuentas.');
       final from = accounts.firstWhere((a) => a['id'] == fromAccountId);
       final to = accounts.firstWhere((a) => a['id'] == toAccountId);
+      final fromCurrency = from['currency'] as String? ?? 'PEN';
+      final toCurrency = to['currency'] as String? ?? 'PEN';
+      final sourceSupportsCurrency =
+          ExchangeRateService.accountSupportsCurrency(
+            accountCurrency: fromCurrency,
+            transactionCurrency: currency,
+            multiCurrency:
+                from['multiCurrency'] == 1 || from['multiCurrency'] == true,
+          );
+      final destinationSupportsCurrency =
+          ExchangeRateService.accountSupportsCurrency(
+            accountCurrency: toCurrency,
+            transactionCurrency: currency,
+            multiCurrency:
+                to['multiCurrency'] == 1 || to['multiCurrency'] == true,
+          );
+      if (!sourceSupportsCurrency ||
+          (!destinationSupportsCurrency &&
+              !ExchangeRateService.supportsConversion(
+                from: currency,
+                to: toCurrency,
+              ))) {
+        throw StateError(
+          'Una de las cuentas no admite movimientos en $currency.',
+        );
+      }
+      final fromExchangeRate = fromCurrency == currency
+          ? null
+          : fromAccountAmount / amount;
+      final toExchangeRate = toCurrency == currency
+          ? null
+          : toAccountAmount / amount;
       final expenseId = await txn.insert('transactions', {
-        'accountId': fromAccountId, 'account': from['name'], 'category': 'Transferencias', 'amount': amount,
-        'type': 'EXPENSE', 'date': date, 'description': description, 'paidBy': paidBy, 'memberId': memberId,
-        'householdId': householdId, 'currency': currency, 'transactionMethod': 'Transferencia entre mis cuentas',
-        'transferId': transferId, 'transferAccountId': toAccountId, 'is_synced': 0,
+        'accountId': fromAccountId,
+        'account': from['name'],
+        'category': 'Transferencias',
+        'amount': amount,
+        'type': 'EXPENSE',
+        'date': date,
+        'description': description,
+        'paidBy': paidBy,
+        'memberId': memberId,
+        'householdId': householdId,
+        'currency': currency,
+        'transactionMethod': 'Transferencia entre mis cuentas',
+        'transferId': transferId,
+        'transferAccountId': toAccountId,
+        'accountAmount': fromAccountAmount,
+        'exchangeRate': fromExchangeRate,
+        'exchangeRateSource': fromCurrency == currency
+            ? 'SAME_CURRENCY'
+            : exchangeRateSource,
+        'exchangeRateProvider': fromCurrency == currency
+            ? null
+            : exchangeRateProvider,
+        'exchangeRateDate': fromCurrency == currency ? null : exchangeRateDate,
+        'is_synced': 0,
       });
       await txn.insert('transactions', {
-        'accountId': toAccountId, 'account': to['name'], 'category': 'Transferencias', 'amount': amount,
-        'type': 'INCOME', 'date': date, 'description': description, 'paidBy': paidBy, 'memberId': memberId,
-        'householdId': householdId, 'currency': currency, 'transactionMethod': 'Transferencia entre mis cuentas',
-        'transferId': transferId, 'transferAccountId': fromAccountId, 'is_synced': 0,
+        'accountId': toAccountId,
+        'account': to['name'],
+        'category': 'Transferencias',
+        'amount': amount,
+        'type': 'INCOME',
+        'date': date,
+        'description': description,
+        'paidBy': paidBy,
+        'memberId': memberId,
+        'householdId': householdId,
+        'currency': currency,
+        'transactionMethod': 'Transferencia entre mis cuentas',
+        'transferId': transferId,
+        'transferAccountId': fromAccountId,
+        'accountAmount': toAccountAmount,
+        'exchangeRate': toExchangeRate,
+        'exchangeRateSource': toCurrency == currency
+            ? 'SAME_CURRENCY'
+            : exchangeRateSource,
+        'exchangeRateProvider': toCurrency == currency
+            ? null
+            : exchangeRateProvider,
+        'exchangeRateDate': toCurrency == currency ? null : exchangeRateDate,
+        'is_synced': 0,
       });
-      await txn.rawUpdate('UPDATE accounts SET balance = balance - ? WHERE id = ?', [amount, fromAccountId]);
-      await txn.rawUpdate('UPDATE accounts SET balance = balance + ? WHERE id = ?', [amount, toAccountId]);
+      await txn.rawUpdate(
+        'UPDATE accounts SET balance = balance - ? WHERE id = ?',
+        [fromAccountAmount, fromAccountId],
+      );
+      await txn.rawUpdate(
+        'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+        [toAccountAmount, toAccountId],
+      );
       return expenseId;
     });
   }
 
   static Future<List<Map<String, dynamic>>> getLocalPersonalDebts() async {
     final client = await db;
-    return client.query('personal_debts', orderBy: 'status ASC, dueDate ASC, id DESC');
+    return client.query(
+      'personal_debts',
+      orderBy: 'status ASC, dueDate ASC, id DESC',
+    );
   }
 
-  static Future<int> insertLocalPersonalDebt({required String title, required String direction, String? creditorName, int? accountId, required double amount, required String currency, String? dueDate, String? note}) async {
+  static Future<int> insertLocalPersonalDebt({
+    required String title,
+    required String direction,
+    String? creditorName,
+    int? accountId,
+    required double amount,
+    required String currency,
+    String? dueDate,
+    String? note,
+  }) async {
     final client = await db;
-    return client.insert('personal_debts', {'title': title.trim(), 'direction': direction, 'creditorName': creditorName?.trim(), 'accountId': accountId, 'amount': amount, 'currency': currency, 'dueDate': dueDate, 'note': note?.trim(), 'is_synced': 0});
+    return client.insert('personal_debts', {
+      'title': title.trim(),
+      'direction': direction,
+      'creditorName': creditorName?.trim(),
+      'accountId': accountId,
+      'amount': amount,
+      'currency': currency,
+      'dueDate': dueDate,
+      'note': note?.trim(),
+      'is_synced': 0,
+    });
   }
 
-  static Future<int> updatePersonalDebtPayment({required int id, required double paidAmount}) async {
+  static Future<int> updatePersonalDebtPayment({
+    required int id,
+    required double paidAmount,
+  }) async {
     final client = await db;
-    final debt = await client.query('personal_debts', where: 'id = ?', whereArgs: [id], limit: 1);
+    final debt = await client.query(
+      'personal_debts',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
     if (debt.isEmpty) return 0;
     final total = (debt.first['amount'] as num).toDouble();
-    return client.update('personal_debts', {'paidAmount': paidAmount.clamp(0, total), 'status': paidAmount >= total ? 'PAID' : 'OPEN', 'is_synced': 0}, where: 'id = ?', whereArgs: [id]);
+    return client.update(
+      'personal_debts',
+      {
+        'paidAmount': paidAmount.clamp(0, total),
+        'status': paidAmount >= total ? 'PAID' : 'OPEN',
+        'is_synced': 0,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
   }
 
   static Future<void> updateLocalInstallmentPlan({
     required String planId,
     required int total,
     required int paid,
-    required double amount,
+    required double accountAmount,
+    required double originalAmount,
+    required String currency,
   }) async {
     final client = await db;
     await client.update(
@@ -680,7 +1623,9 @@ class LocalDbService {
       {
         'installmentTotal': total,
         'installmentPaid': paid,
-        'installmentAmount': amount,
+        'installmentAmount': accountAmount,
+        'installmentOriginalAmount': originalAmount,
+        'installmentCurrency': currency,
         'is_synced': 0,
       },
       where: 'installmentPlanId = ? AND type = ?',
@@ -700,7 +1645,13 @@ class LocalDbService {
     final transactions = await client.query(
       'transactions',
       where:
-          'householdId = ? AND isHousehold = 1 AND type = ? AND date LIKE ?',
+          'householdId = ? AND isHousehold = 1 AND isHouseholdShared = 1 AND type = ? AND date LIKE ?',
+      whereArgs: [householdId, 'EXPENSE', '$month%'],
+    );
+    final undividedTransactions = await client.query(
+      'transactions',
+      where:
+          'householdId = ? AND isHousehold = 1 AND isHouseholdShared = 0 AND type = ? AND date LIKE ?',
       whereArgs: [householdId, 'EXPENSE', '$month%'],
     );
     final transactionIds = transactions.map((t) => t['id']).toList();
@@ -717,11 +1668,26 @@ class LocalDbService {
       (sharesByTransaction[share['transactionId']] ??= []).add(share);
     }
 
-    final paid = <String, double>{for (final member in members) member['id'] as String: 0};
-    final owed = <String, double>{for (final member in members) member['id'] as String: 0};
+    final paid = <String, double>{
+      for (final member in members) member['id'] as String: 0,
+    };
+    final owed = <String, double>{
+      for (final member in members) member['id'] as String: 0,
+    };
     var total = 0.0;
+    final undividedTotal = undividedTransactions.fold<double>(
+      0,
+      (sum, transaction) =>
+          sum +
+          (((transaction['accountAmount'] as num?) ??
+                  (transaction['amount'] as num))
+              .toDouble()),
+    );
     for (final transaction in transactions) {
-      final amount = (transaction['amount'] as num).toDouble();
+      final amount =
+          ((transaction['accountAmount'] as num?) ??
+                  (transaction['amount'] as num))
+              .toDouble();
       total += amount;
       final payer = transaction['memberId'] as String?;
       if (payer != null) paid[payer] = (paid[payer] ?? 0) + amount;
@@ -790,12 +1756,15 @@ class LocalDbService {
       if (debtors[debtorIndex].value <= 0.005) debtorIndex++;
     }
 
-    String memberName(String id) => members.firstWhere(
-          (member) => member['id'] == id,
-          orElse: () => {'name': 'Miembro'},
-        )['name'] as String;
+    String memberName(String id) =>
+        members.firstWhere(
+              (member) => member['id'] == id,
+              orElse: () => {'name': 'Miembro'},
+            )['name']
+            as String;
     return {
       'totalHouseholdExpense': total,
+      'totalHouseholdUndividedExpense': undividedTotal,
       'fairSharePerPerson': members.isEmpty ? 0.0 : total / members.length,
       'breakdown': members
           .map(
@@ -818,6 +1787,39 @@ class LocalDbService {
           )
           .toList(),
     };
+  }
+
+  static Future<List<Map<String, dynamic>>> getLocalHouseholdDebts({
+    required Map<String, dynamic> householdProfile,
+  }) async {
+    final client = await db;
+    final householdId = householdProfile['id'] as String;
+    final members = (householdProfile['members'] as List<dynamic>)
+        .cast<Map<String, dynamic>>();
+    final expenses = await client.query(
+      'transactions',
+      where:
+          'householdId = ? AND isHousehold = 1 AND isHouseholdShared = 1 AND type = ?',
+      whereArgs: [householdId, 'EXPENSE'],
+      orderBy: 'date ASC, id ASC',
+    );
+    final shares = await client.query(
+      'household_expense_shares',
+      where: 'householdId = ?',
+      whereArgs: [householdId],
+    );
+    final settlements = await client.query(
+      'household_settlements',
+      where: 'householdId = ?',
+      whereArgs: [householdId],
+      orderBy: 'date ASC, id ASC',
+    );
+    return HouseholdDebtService.calculateOpenDebts(
+      members: members,
+      expenses: expenses,
+      shares: shares,
+      settlements: settlements,
+    );
   }
 
   static Future<int> insertLocalHouseholdSettlement({
@@ -908,6 +1910,10 @@ class LocalDbService {
   }
 
   static Future<int> insertLocalExternalPaymentIncome({
+    required String householdId,
+    required String fromMemberId,
+    required String toMemberId,
+    required String registeredByMemberId,
     required int accountId,
     required int? categoryId,
     required String accountName,
@@ -947,8 +1953,71 @@ class LocalDbService {
       if (updated == 0) {
         throw StateError('No existe la cuenta de ingreso seleccionada.');
       }
+      await txn.insert('household_settlements', {
+        'householdId': householdId,
+        'fromMemberId': fromMemberId,
+        'toMemberId': toMemberId,
+        'registeredByMemberId': registeredByMemberId,
+        'amount': amount,
+        'date': date,
+        'note': note,
+        'incomeTransactionId': id,
+        'is_synced': 0,
+      });
       return id;
     });
+  }
+
+  static Future<void> _advanceSubscriptionSchedule(
+    DatabaseExecutor executor,
+    int subscriptionId,
+    String dueDate,
+  ) async {
+    final subscriptions = await executor.query(
+      'subscriptions',
+      columns: ['dueDay', 'nextAutomaticDate'],
+      where: 'id = ?',
+      whereArgs: [subscriptionId],
+      limit: 1,
+    );
+    if (subscriptions.isEmpty) {
+      throw StateError('No existe la suscripción local $subscriptionId.');
+    }
+
+    final subscription = subscriptions.first;
+    final nextAutomaticDate = subscription['nextAutomaticDate'] as String?;
+    if (nextAutomaticDate != null && nextAutomaticDate.compareTo(dueDate) > 0) {
+      return;
+    }
+
+    final nextDueDate = AutomaticPaymentSchedule.nextDueDate(
+      AutomaticPaymentSchedule.parseDate(dueDate),
+      (subscription['dueDay'] as num).toInt(),
+    );
+    await executor.update(
+      'subscriptions',
+      {
+        'nextAutomaticDate': AutomaticPaymentSchedule.formatDate(nextDueDate),
+        'is_synced': 0,
+      },
+      where: 'id = ?',
+      whereArgs: [subscriptionId],
+    );
+  }
+
+  static Future<bool> _hasSubscriptionPayment(
+    DatabaseExecutor executor,
+    int subscriptionId,
+    String dueDate,
+  ) async {
+    final rows = await executor.query(
+      'transactions',
+      columns: ['id'],
+      where: 'subscriptionId = ? AND subscriptionDueDate = ? AND type = ?',
+      whereArgs: [subscriptionId, dueDate, 'EXPENSE'],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
   }
 
   static Future<int> processDueAutomaticPayments({
@@ -967,6 +2036,66 @@ class LocalDbService {
     final memberId = householdProfile['ownerId'] as String?;
     final paidBy =
         householdProfile['ownerName'] as String? ?? 'Pago automático';
+
+    final pendingSubscriptions = await client.query(
+      'subscriptions',
+      where:
+          'autoPayment = 1 AND nextAutomaticDate IS NOT NULL AND nextAutomaticDate <= ?',
+      whereArgs: [todayString],
+      orderBy: 'nextAutomaticDate ASC, id ASC',
+    );
+    final dailyQuotesByDate = <String, ExchangeRateQuote>{};
+    for (final subscription in pendingSubscriptions) {
+      final accountId = subscription['accountId'] as int;
+      final accountRows = await client.query(
+        'accounts',
+        where: 'id = ?',
+        whereArgs: [accountId],
+        limit: 1,
+      );
+      if (accountRows.isEmpty) {
+        throw StateError(
+          'No existe la cuenta asociada al pago "${subscription['name']}".',
+        );
+      }
+      final account = accountRows.first;
+      final accountCurrency = account['currency'] as String? ?? 'PEN';
+      final paymentCurrency = subscription['currency'] as String? ?? 'PEN';
+      final multiCurrency =
+          account['multiCurrency'] == 1 || account['multiCurrency'] == true;
+      if (!ExchangeRateService.accountSupportsCurrency(
+        accountCurrency: accountCurrency,
+        transactionCurrency: paymentCurrency,
+        multiCurrency: multiCurrency,
+      )) {
+        throw StateError(
+          'La cuenta de "${subscription['name']}" no admite movimientos en $paymentCurrency.',
+        );
+      }
+
+      if (accountCurrency.toUpperCase() == paymentCurrency.toUpperCase()) {
+        continue;
+      }
+      var dueDate = AutomaticPaymentSchedule.parseDate(
+        subscription['nextAutomaticDate'] as String,
+      );
+      while (!dueDate.isAfter(today)) {
+        final dateString = AutomaticPaymentSchedule.formatDate(dueDate);
+        final alreadyPaid = await _hasSubscriptionPayment(
+          client,
+          subscription['id'] as int,
+          dateString,
+        );
+        if (!alreadyPaid && !dailyQuotesByDate.containsKey(dateString)) {
+          dailyQuotesByDate[dateString] =
+              await ExchangeRateService.getUsdToPenQuote(date: dueDate);
+        }
+        dueDate = AutomaticPaymentSchedule.nextDueDate(
+          dueDate,
+          subscription['dueDay'] as int,
+        );
+      }
+    }
 
     return client.transaction((txn) async {
       final dueSubscriptions = await txn.query(
@@ -1001,6 +2130,20 @@ class LocalDbService {
             'No existe la cuenta asociada al pago "${subscription['name']}".',
           );
         }
+        final accountCurrency = accounts.first['currency'] as String? ?? 'PEN';
+        final paymentCurrency = subscription['currency'] as String? ?? 'PEN';
+        final multiCurrency =
+            accounts.first['multiCurrency'] == 1 ||
+            accounts.first['multiCurrency'] == true;
+        if (!ExchangeRateService.accountSupportsCurrency(
+          accountCurrency: accountCurrency,
+          transactionCurrency: paymentCurrency,
+          multiCurrency: multiCurrency,
+        )) {
+          throw StateError(
+            'La cuenta de "${subscription['name']}" ya no admite movimientos en $paymentCurrency.',
+          );
+        }
         final categories = await txn.query(
           'categories',
           where: 'id = ? AND type = ?',
@@ -1015,29 +2158,73 @@ class LocalDbService {
 
         final amount = (subscription['amount'] as num).toDouble();
         final isShared = (subscription['isShared'] as int? ?? 0) == 1;
+        final subscriptionId = subscription['id'] as int;
         var dueDate = AutomaticPaymentSchedule.parseDate(
           subscription['nextAutomaticDate'] as String,
         );
         while (!dueDate.isAfter(today)) {
+          final dueDateString = AutomaticPaymentSchedule.formatDate(dueDate);
+          if (await _hasSubscriptionPayment(
+            txn,
+            subscriptionId,
+            dueDateString,
+          )) {
+            dueDate = AutomaticPaymentSchedule.nextDueDate(
+              dueDate,
+              subscription['dueDay'] as int,
+            );
+            continue;
+          }
+          var accountAmount = amount;
+          double? exchangeRate;
+          var exchangeRateSource = 'SAME_CURRENCY';
+          ExchangeRateQuote? exchangeRateQuote;
+          if (accountCurrency.toUpperCase() != paymentCurrency.toUpperCase()) {
+            exchangeRateQuote = dailyQuotesByDate[dueDateString];
+            if (exchangeRateQuote == null) {
+              throw StateError(
+                'No se encontró el tipo de cambio diario para $dueDateString.',
+              );
+            }
+            accountAmount = ExchangeRateService.convert(
+              amount: amount,
+              from: paymentCurrency,
+              to: accountCurrency,
+              usdToPen: exchangeRateQuote.usdToPen,
+            );
+            exchangeRate = accountAmount / amount;
+            exchangeRateSource = 'DAILY';
+          }
           await txn.insert('transactions', {
             'accountId': accountId,
             'categoryId': categoryId,
             'account': accounts.first['name'],
             'category': categories.first['name'],
             'amount': amount,
+            'accountAmount': accountAmount,
+            'exchangeRate': exchangeRate,
+            'exchangeRateSource': exchangeRateSource,
+            'exchangeRateProvider': exchangeRateQuote?.provider,
+            'exchangeRateDate': exchangeRateQuote?.date
+                .toIso8601String()
+                .split('T')
+                .first,
             'type': 'EXPENSE',
-            'date': AutomaticPaymentSchedule.formatDate(dueDate),
+            'date': dueDateString,
             'description': 'Pago automático: ${subscription['name']}',
+            'storeName': subscription['name'],
             'paidBy': paidBy,
             'householdId': isShared ? householdId : null,
             'memberId': memberId,
-            'currency': subscription['currency'] ?? 'PEN',
+            'currency': paymentCurrency,
             'isHousehold': isShared ? 1 : 0,
+            'subscriptionId': subscriptionId,
+            'subscriptionDueDate': dueDateString,
             'is_synced': 0,
           });
           final updatedAccounts = await txn.rawUpdate(
             'UPDATE accounts SET balance = balance - ? WHERE id = ?',
-            [amount, accountId],
+            [accountAmount, accountId],
           );
           if (updatedAccounts == 0) {
             throw StateError('No existe la cuenta local $accountId.');
@@ -1407,7 +2594,7 @@ class LocalDbService {
         'isShared': a['isShared'] == true ? 1 : 0,
         'statementDay': a['statementDay'],
         'paymentDueDay': a['paymentDueDay'],
-        'installmentInterestRate': a['installmentInterestRate'] ?? 0,
+        'installmentTea': a['installmentTea'] ?? 0,
         'accountTypeId': a['accountTypeId'] ?? 1,
         'is_synced': 1,
       });
@@ -1453,6 +2640,11 @@ class LocalDbService {
         'paidBy': t['paidBy'],
         'currency': t['currency'] ?? 'PEN',
         'isHousehold': t['isHousehold'] == true ? 1 : 0,
+        'isHouseholdShared':
+            t['isHouseholdShared'] == true ||
+                (t['isHouseholdShared'] == null && t['isHousehold'] == true)
+            ? 1
+            : 0,
         'is_synced': 1,
       });
     }
@@ -1498,10 +2690,12 @@ class LocalDbService {
           ? retainedCategoryId
           : categoryIds[categoryName] ?? retainedCategoryId;
       batch.insert('subscriptions', {
+        if (existingSubscription != null) 'id': existingSubscription['id'],
         'cloudId': s['id'],
         'name': s['name'],
         'amount': s['amount'],
-        'amountType': existingSubscription?['amountType'] ?? s['amountType'] ?? 'FIXED',
+        'amountType':
+            existingSubscription?['amountType'] ?? s['amountType'] ?? 'FIXED',
         'currency': s['currency'] ?? 'PEN',
         'dueDay': s['dueDay'],
         'accountId': s['accountId'],
@@ -1544,9 +2738,12 @@ class LocalDbService {
     required bool isShared,
     required String ownerMemberId,
     required bool allowHouseholdPayments,
+    bool multiCurrency = false,
+    bool availableForUse = true,
     int? statementDay,
     int? paymentDueDay,
-    double installmentInterestRate = 0,
+    double installmentTea = 0,
+    double minimumPaymentPercentage = 0,
   }) async {
     final client = await db;
     return await client.insert('accounts', {
@@ -1558,9 +2755,12 @@ class LocalDbService {
       'isShared': isShared ? 1 : 0,
       'ownerMemberId': isShared ? null : ownerMemberId,
       'allowHouseholdPayments': isShared || allowHouseholdPayments ? 1 : 0,
+      'multiCurrency': multiCurrency ? 1 : 0,
+      'availableForUse': availableForUse ? 1 : 0,
       'statementDay': statementDay,
       'paymentDueDay': paymentDueDay,
-      'installmentInterestRate': installmentInterestRate,
+      'installmentTea': installmentTea,
+      'minimumPaymentPercentage': minimumPaymentPercentage,
       'is_synced': 0, // 👈 Pendiente de subir a Azure
     });
   }
@@ -1575,9 +2775,12 @@ class LocalDbService {
     required bool isShared,
     required String ownerMemberId,
     required bool allowHouseholdPayments,
+    bool multiCurrency = false,
+    bool availableForUse = true,
     int? statementDay,
     int? paymentDueDay,
-    double installmentInterestRate = 0,
+    double installmentTea = 0,
+    double minimumPaymentPercentage = 0,
   }) async {
     final client = await db;
     return await client.update(
@@ -1589,11 +2792,13 @@ class LocalDbService {
         'currency': currency,
         'isShared': isShared ? 1 : 0,
         'ownerMemberId': isShared ? null : ownerMemberId,
-        'allowHouseholdPayments':
-            isShared || allowHouseholdPayments ? 1 : 0,
+        'allowHouseholdPayments': isShared || allowHouseholdPayments ? 1 : 0,
+        'multiCurrency': multiCurrency ? 1 : 0,
+        'availableForUse': availableForUse ? 1 : 0,
         'statementDay': statementDay,
         'paymentDueDay': paymentDueDay,
-        'installmentInterestRate': installmentInterestRate,
+        'installmentTea': installmentTea,
+        'minimumPaymentPercentage': minimumPaymentPercentage,
         'is_synced': 0, // 👈 Marca como pendiente de sincronizar
       },
       where: 'id = ?',
@@ -1601,9 +2806,55 @@ class LocalDbService {
     );
   }
 
-  static Future<int> updateLocalAccountInterest(int id, double rate) async {
+  static Future<List<Map<String, dynamic>>> getCardPaymentSchedules(
+    int accountId,
+  ) async {
     final client = await db;
-    return client.update('accounts', {'installmentInterestRate': rate.clamp(0, 100), 'is_synced': 0}, where: 'id = ?', whereArgs: [id]);
+    return client.query(
+      'card_payment_schedules',
+      where: 'accountId = ?',
+      whereArgs: [accountId],
+      orderBy: 'billingMonth ASC',
+    );
+  }
+
+  static Future<int> upsertCardPaymentSchedule({
+    required int accountId,
+    required String billingMonth,
+    required DateTime statementDate,
+    DateTime? paymentDueDate,
+    double? minimumPaymentAmount,
+  }) async {
+    final client = await db;
+    final values = {
+      'accountId': accountId,
+      'billingMonth': billingMonth,
+      'statementDate':
+          '${statementDate.year.toString().padLeft(4, '0')}-'
+          '${statementDate.month.toString().padLeft(2, '0')}-'
+          '${statementDate.day.toString().padLeft(2, '0')}',
+      'paymentDueDate': paymentDueDate == null
+          ? null
+          : '${paymentDueDate.year.toString().padLeft(4, '0')}-'
+                '${paymentDueDate.month.toString().padLeft(2, '0')}-'
+                '${paymentDueDate.day.toString().padLeft(2, '0')}',
+      'minimumPaymentAmount': minimumPaymentAmount,
+      'is_synced': 0,
+    };
+    return client.insert(
+      'card_payment_schedules',
+      values,
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  static Future<int> deleteCardPaymentSchedule(int id) async {
+    final client = await db;
+    return client.delete(
+      'card_payment_schedules',
+      where: 'id = ?',
+      whereArgs: [id],
+    );
   }
 
   // ELIMINAR CUENTA EN SQLITE LOCAL
@@ -1682,6 +2933,8 @@ class LocalDbService {
     required double currentEstimatedValue,
     String? roomLocation,
     String? warrantyExpirationDate,
+    List<String> categories = const [],
+    String? customCategory,
     required bool isShared,
   }) async {
     final client = await db;
@@ -1691,6 +2944,10 @@ class LocalDbService {
       'purchasePrice': purchasePrice,
       'currentEstimatedValue': currentEstimatedValue,
       'roomLocation': roomLocation,
+      'categoriesJson': jsonEncode(categories),
+      'customCategory': customCategory?.trim().isEmpty == true
+          ? null
+          : customCategory?.trim(),
       'warrantyExpirationDate': warrantyExpirationDate,
       'isShared': isShared ? 1 : 0,
       'is_synced': 0,
@@ -1731,8 +2988,8 @@ class LocalDbService {
       'accountId': accountId,
       'accountName': accountName,
       'autoPayment': autoPayment ? 1 : 0,
-      'categoryId': autoPayment ? categoryId : null,
-      'categoryName': autoPayment ? categoryName : null,
+      'categoryId': categoryId,
+      'categoryName': categoryName,
       'nextAutomaticDate': nextAutomaticDate,
       'reminderEnabled': reminderEnabled ? 1 : 0,
       'reminderDaysBefore': reminderDaysBefore.clamp(0, 30),
@@ -1765,11 +3022,61 @@ class LocalDbService {
       {
         'autoPayment': autoPayment ? 1 : 0,
         'amountType': amountType,
-        'categoryId': autoPayment ? categoryId : null,
-        'categoryName': autoPayment ? categoryName : null,
+        'categoryId': categoryId,
+        'categoryName': categoryName,
         'nextAutomaticDate': nextAutomaticDate,
         'reminderEnabled': reminderEnabled ? 1 : 0,
         'reminderDaysBefore': reminderDaysBefore.clamp(0, 30),
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  static Future<int> updateLocalSubscription({
+    required int id,
+    required String name,
+    required double amount,
+    required String amountType,
+    required String currency,
+    required int dueDay,
+    required int accountId,
+    required String accountName,
+    required bool isShared,
+    required bool autoPayment,
+    required int? categoryId,
+    required String? categoryName,
+    required String? nextAutomaticDate,
+    required bool reminderEnabled,
+    required int reminderDaysBefore,
+  }) async {
+    if (autoPayment &&
+        (categoryId == null ||
+            categoryName == null ||
+            nextAutomaticDate == null)) {
+      throw ArgumentError(
+        'Los pagos automáticos requieren categoría y próximo vencimiento.',
+      );
+    }
+    final client = await db;
+    return client.update(
+      'subscriptions',
+      {
+        'name': name.trim(),
+        'amount': amount,
+        'amountType': amountType,
+        'currency': currency,
+        'dueDay': dueDay,
+        'accountId': accountId,
+        'accountName': accountName,
+        'isShared': isShared ? 1 : 0,
+        'autoPayment': autoPayment ? 1 : 0,
+        'categoryId': categoryId,
+        'categoryName': categoryName,
+        'nextAutomaticDate': nextAutomaticDate,
+        'reminderEnabled': reminderEnabled ? 1 : 0,
+        'reminderDaysBefore': reminderDaysBefore.clamp(0, 30),
+        'is_synced': 0,
       },
       where: 'id = ?',
       whereArgs: [id],
@@ -1782,6 +3089,7 @@ class LocalDbService {
     required double currentSavedAmount,
     required String currency,
     required bool isShared,
+    List<int> accountIds = const [],
   }) async {
     final client = await db;
     return client.insert('savings_goals', {
@@ -1789,6 +3097,7 @@ class LocalDbService {
       'targetAmount': targetAmount,
       'currentSavedAmount': currentSavedAmount,
       'currency': currency,
+      'accountIds': jsonEncode(accountIds),
       'isShared': isShared ? 1 : 0,
       'is_synced': 0,
     });

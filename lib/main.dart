@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'screens/auth_screen.dart';
 import 'screens/main_screen.dart';
 import 'services/api_service.dart';
@@ -8,6 +9,7 @@ import 'theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await initializeDateFormatting('es_PE');
   runApp(const FinanceApp());
 
   // La inicialización de notificaciones no debe bloquear el primer frame.

@@ -6,12 +6,14 @@ class AnimatedTransactionTile extends StatelessWidget {
   final Map<String, dynamic> transaction;
   final int index;
   final VoidCallback onTap;
+  final String? accountCurrency;
 
   const AnimatedTransactionTile({
     super.key,
     required this.transaction,
     required this.index,
     required this.onTap,
+    this.accountCurrency,
   });
 
   String _format(num amount, String curr) {
@@ -21,9 +23,34 @@ class AnimatedTransactionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isIncome = transaction['type'] == 'INCOME';
+    final isIncome =
+        transaction['type'] == 'INCOME' ||
+        transaction['type'] == 'REIMBURSEMENT';
+    final isTransfer = transaction['transferId'] != null;
+    final displayCurrency = isTransfer
+        ? accountCurrency ?? transaction['currency'] as String? ?? 'PEN'
+        : transaction['currency'] as String? ?? 'PEN';
+    final displayAmount = isTransfer
+        ? transaction['accountAmount'] as num? ?? transaction['amount'] as num
+        : transaction['amount'] as num;
     final isHome =
         transaction['isHousehold'] == true || transaction['isHousehold'] == 1;
+    final isHouseholdShared =
+        transaction['isHouseholdShared'] == true ||
+        transaction['isHouseholdShared'] == 1;
+    final linkedReimbursement =
+        transaction['linkedReimbursement'] as Map<String, dynamic>?;
+    final reimbursementAmount =
+        (linkedReimbursement?['amount'] as num?)?.toDouble() ?? 0;
+    final reimbursementPaid =
+        (linkedReimbursement?['paidAmount'] as num?)?.toDouble() ?? 0;
+    final reimbursementRemaining = (reimbursementAmount - reimbursementPaid)
+        .clamp(0, reimbursementAmount);
+    final reimbursementLabel = reimbursementRemaining <= 0.005
+        ? 'Reembolsado'
+        : reimbursementPaid > 0
+        ? 'Parcial'
+        : 'Por cobrar';
     final color = isIncome ? AppColors.pastelMint : AppColors.pastelCoral;
 
     return TweenAnimationBuilder<double>(
@@ -91,6 +118,50 @@ class AnimatedTransactionTile extends StatelessWidget {
                               ),
                             ),
                           ],
+                          if (isHome && isHouseholdShared) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.pastelMint.withValues(
+                                  alpha: 0.2,
+                                ),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: const Text(
+                                'Dividido',
+                                style: TextStyle(
+                                  color: AppColors.pastelMint,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (linkedReimbursement != null) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.pastelMint.withOpacity(0.2),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                reimbursementLabel,
+                                style: TextStyle(
+                                  color: AppColors.pastelMint,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                       const SizedBox(height: 2),
@@ -108,7 +179,7 @@ class AnimatedTransactionTile extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Text(
-                      '${isIncome ? '+' : '-'}${_format(transaction['amount'], transaction['currency'] ?? 'PEN')}',
+                      '${isIncome ? '+' : '-'}${_format(displayAmount, displayCurrency)}',
                       style: TextStyle(
                         color: color,
                         fontWeight: FontWeight.w800,

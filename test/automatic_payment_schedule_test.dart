@@ -19,4 +19,17 @@ void main() {
       DateTime(2026, 7, 5),
     );
   });
+
+  test(
+    'a payment before the due day is associated with the upcoming cycle',
+    () {
+      expect(
+        AutomaticPaymentSchedule.firstDueDateOnOrAfter(
+          DateTime(2026, 11, 27),
+          1,
+        ),
+        DateTime(2026, 12, 1),
+      );
+    },
+  );
 }

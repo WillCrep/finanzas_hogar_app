@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
@@ -81,6 +82,80 @@ class ApiService {
   static Future<Map<String, String>> _getHeaders() async {
     final token = await getToken();
     return {'Content-Type': 'application/json', 'x-access-token': token ?? ''};
+  }
+
+  static Future<Map<String, dynamic>> groqChatCompletion(
+    List<Map<String, String>> messages,
+  ) async {
+    final body = jsonEncode({
+      'messages': messages,
+      'temperature': 0.3,
+      'max_tokens': 1200,
+    });
+    if (utf8.encode(body).length > 44_000) {
+      throw const ApiServiceException(
+        'La consulta y su contexto superan el límite permitido. '
+        'Inicia una conversación nueva e inténtalo otra vez.',
+      );
+    }
+
+    late final http.Response response;
+    try {
+      response = await http
+          .post(
+            Uri.parse('$baseUrl/groq/chat/completions'),
+            headers: await _getHeaders(),
+            body: body,
+          )
+          .timeout(const Duration(seconds: 50));
+    } on TimeoutException {
+      throw const ApiServiceException(
+        'La consulta tardó demasiado. Comprueba tu conexión e inténtalo otra vez.',
+      );
+    } on SocketException {
+      throw const ApiServiceException(
+        'No se pudo conectar con el servicio de IA. Comprueba tu conexión.',
+      );
+    }
+    if (response.statusCode != 200) {
+      final message = switch (response.statusCode) {
+        401 => 'La sesión expiró. Vuelve a iniciar sesión.',
+        413 => 'La consulta supera el tamaño permitido por el servicio.',
+        429 =>
+          'Alcanzaste el límite temporal de consultas de IA. '
+              'Espera un minuto e inténtalo de nuevo.',
+        502 => 'El proveedor de IA no está disponible en este momento.',
+        503 => 'El servicio de IA no está configurado o no está disponible.',
+        _ =>
+          _apiErrorMessage(response.body) ??
+              'No se pudo completar la consulta de IA '
+                  '(HTTP ${response.statusCode}).',
+      };
+      throw ApiServiceException(message, statusCode: response.statusCode);
+    }
+
+    final decoded = jsonDecode(response.body);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException(
+        'El servicio de IA devolvió una respuesta no reconocida.',
+      );
+    }
+    return decoded;
+  }
+
+  static String? _apiErrorMessage(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic> && decoded['error'] is String) {
+        final message = (decoded['error'] as String).trim();
+        return message.isEmpty
+            ? null
+            : message.substring(0, message.length.clamp(0, 240));
+      }
+    } on FormatException {
+      return null;
+    }
+    return null;
   }
 
   // 1. LOGIN
@@ -512,4 +587,14 @@ class ApiService {
     }
     return null;
   }
+}
+
+class ApiServiceException implements Exception {
+  final String message;
+  final int? statusCode;
+
+  const ApiServiceException(this.message, {this.statusCode});
+
+  @override
+  String toString() => message;
 }

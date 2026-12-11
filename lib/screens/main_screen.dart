@@ -3,18 +3,25 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:intl/intl.dart';
 import '../services/api_service.dart';
+import '../services/ai_financial_assistant_service.dart';
 import '../services/local_db_service.dart';
 import '../services/financial_summary_service.dart';
 import '../services/automatic_payment_schedule.dart';
+import '../services/card_payment_schedule.dart';
+import '../services/card_installment_calculator.dart';
 import '../services/payment_notification_service.dart';
 import '../services/attachment_service.dart';
+import '../services/exchange_rate_service.dart';
 import 'dart:io';
 import '../theme/app_theme.dart';
 import '../widgets/animated_bank_card.dart';
 import '../widgets/animated_kpi_card.dart';
 import '../widgets/animated_transaction_tile.dart';
+import '../widgets/financial_charts_section.dart';
+import 'ai_assistant_screen.dart';
 import 'location_picker_screen.dart';
 import 'account_detail_screen.dart';
 
@@ -52,8 +59,10 @@ class _MainScreenState extends State<MainScreen> {
   List<dynamic> subscriptions = [];
   List<dynamic> savingsGoals = [];
   List<Map<String, dynamic>> personalDebts = [];
+  List<Map<String, dynamic>> householdDebts = [];
   Map<String, dynamic>? settlement;
   Map<String, dynamic>? localHouseholdProfile;
+  final Set<int> _openingSubscriptionPayments = {};
 
   // Controladores de búsqueda y filtros locales
   final TextEditingController _searchCtrl = TextEditingController();
@@ -70,13 +79,20 @@ class _MainScreenState extends State<MainScreen> {
     PaymentNotificationService.onNotificationTap = _handlePaymentNotification;
     loadLocalData().then((_) {
       if (!mounted || widget.quickAction == null) return;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _applyQuickAction(widget.quickAction!));
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _applyQuickAction(widget.quickAction!),
+      );
     });
   }
 
   Future<void> _handlePaymentNotification(String? payload) async {
     await loadLocalData();
-    if (!mounted || payload == null || !payload.startsWith('fixed-payment:')) return;
+    if (!mounted || payload == null) return;
+    if (payload.startsWith('card-payment:')) {
+      await _showCardPaymentSimulator();
+      return;
+    }
+    if (!payload.startsWith('fixed-payment:')) return;
     final id = int.tryParse(payload.substring('fixed-payment:'.length));
     if (id == null) return;
     final subscription = subscriptions.cast<Map<String, dynamic>?>().firstWhere(
@@ -84,14 +100,339 @@ class _MainScreenState extends State<MainScreen> {
       orElse: () => null,
     );
     if (subscription == null) return;
-    _showTxDialog(prefilledData: {
-      'transactionType': 'EXPENSE',
-      'accountId': subscription['accountId'],
-      'categoryId': subscription['categoryId'],
-      'amount': (subscription['amount'] as num?)?.toDouble() ?? 0,
-      'storeName': subscription['name'],
-      'description': 'Pago de ${subscription['name']}',
-    });
+    await _registerSubscriptionPayment(subscription);
+  }
+
+  DateTime _nextSubscriptionDueDate(Map<String, dynamic> subscription) {
+    final today = DateTime.now();
+    final dueDay = (subscription['dueDay'] as num).toInt();
+    final upcomingDueDate = AutomaticPaymentSchedule.firstDueDateOnOrAfter(
+      today,
+      dueDay,
+    );
+    final scheduledDate = DateTime.tryParse(
+      subscription['nextAutomaticDate'] as String? ?? '',
+    );
+    if (scheduledDate == null) {
+      return upcomingDueDate;
+    }
+    if (scheduledDate.isBefore(upcomingDueDate) &&
+        upcomingDueDate.difference(scheduledDate).inDays > 31) {
+      return upcomingDueDate;
+    }
+    return scheduledDate;
+  }
+
+  Map<String, dynamic>? _subscriptionPaymentForDueDate(
+    int subscriptionId,
+    DateTime dueDate,
+  ) {
+    final dueDateString = AutomaticPaymentSchedule.formatDate(dueDate);
+    for (final raw in allTransactions) {
+      final transaction = Map<String, dynamic>.from(raw as Map);
+      if (transaction['type'] == 'EXPENSE' &&
+          transaction['subscriptionId'] == subscriptionId &&
+          transaction['subscriptionDueDate'] == dueDateString) {
+        return transaction;
+      }
+    }
+    return null;
+  }
+
+  List<Map<String, dynamic>> _subscriptionPaymentHistory(int subscriptionId) {
+    final payments = allTransactions
+        .map((raw) => Map<String, dynamic>.from(raw as Map))
+        .where(
+          (transaction) =>
+              transaction['type'] == 'EXPENSE' &&
+              transaction['subscriptionId'] == subscriptionId,
+        )
+        .toList();
+    payments.sort(
+      (first, second) =>
+          (second['date'] as String).compareTo(first['date'] as String),
+    );
+    return payments;
+  }
+
+  Future<void> _registerSubscriptionPayment(
+    Map<String, dynamic> subscription,
+  ) async {
+    final subscriptionId = subscription['id'] as int;
+    if (!_openingSubscriptionPayments.add(subscriptionId)) return;
+    try {
+      final dueDate = _nextSubscriptionDueDate(subscription);
+      final existingPayment = _subscriptionPaymentForDueDate(
+        subscriptionId,
+        dueDate,
+      );
+      if (existingPayment != null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Este vencimiento ya figura pagado.')),
+          );
+        }
+        return;
+      }
+      final dueDateLabel = DateFormat('dd/MM/yyyy').format(dueDate);
+      await _showTxDialog(
+        prefilledData: {
+          'transactionType': 'EXPENSE',
+          'accountId': subscription['accountId'],
+          'categoryId': subscription['categoryId'],
+          'amount': (subscription['amount'] as num?)?.toDouble() ?? 0,
+          'currency': subscription['currency'] as String? ?? 'PEN',
+          'date': DateFormat('yyyy-MM-dd').format(DateTime.now()),
+          'storeName': subscription['name'],
+          'description':
+              'Pago de ${subscription['name']} • Vencimiento $dueDateLabel',
+          'isHousehold': subscription['isShared'],
+          'subscriptionId': subscriptionId,
+          'subscriptionDueDate': AutomaticPaymentSchedule.formatDate(dueDate),
+        },
+      );
+    } finally {
+      _openingSubscriptionPayments.remove(subscriptionId);
+    }
+  }
+
+  Future<void> _linkExistingSubscriptionPayment(
+    Map<String, dynamic> subscription,
+  ) async {
+    final subscriptionId = subscription['id'] as int;
+    if (!_openingSubscriptionPayments.add(subscriptionId)) return;
+    try {
+      final dueDate = _nextSubscriptionDueDate(subscription);
+      if (_subscriptionPaymentForDueDate(subscriptionId, dueDate) != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Este vencimiento ya figura pagado.')),
+        );
+        return;
+      }
+
+      final expenses = await LocalDbService.getLocalTransactions(
+        type: 'EXPENSE',
+      );
+      if (!mounted) return;
+      final availableExpenses = expenses
+          .where(
+            (expense) =>
+                expense['subscriptionId'] == null &&
+                expense['transferId'] == null,
+          )
+          .toList();
+      final selectedExpense = await _showExistingSubscriptionExpensePicker(
+        expenses: availableExpenses,
+        dueDate: dueDate,
+      );
+      if (selectedExpense == null || !mounted) return;
+
+      final expenseDate = DateTime.tryParse(
+        selectedExpense['date'] as String? ?? '',
+      );
+      final expenseDateLabel = expenseDate == null
+          ? selectedExpense['date'] as String? ?? 'fecha desconocida'
+          : DateFormat('dd/MM/yyyy').format(expenseDate);
+      final selectedDescription = (selectedExpense['description'] as String?)
+          ?.trim();
+      final selectedStoreName = (selectedExpense['storeName'] as String?)
+          ?.trim();
+      final selectedCategory = (selectedExpense['category'] as String?)?.trim();
+      final expenseTitle = selectedDescription?.isNotEmpty == true
+          ? selectedDescription!
+          : selectedStoreName?.isNotEmpty == true
+          ? selectedStoreName!
+          : selectedCategory?.isNotEmpty == true
+          ? selectedCategory!
+          : 'Gasto';
+      final expenseAmountLabel = _format(
+        selectedExpense['amount'] as num? ?? 0,
+        selectedExpense['currency'] as String? ?? 'PEN',
+      );
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Vincular gasto al vencimiento'),
+          content: Text(
+            'El gasto "$expenseTitle" por $expenseAmountLabel, del '
+            '$expenseDateLabel, se asociará al vencimiento del '
+            '${DateFormat('dd/MM/yyyy').format(dueDate)}. No se creará otro gasto.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Vincular'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+
+      await LocalDbService.linkExistingExpenseToSubscription(
+        transactionId: selectedExpense['id'] as int,
+        subscriptionId: subscriptionId,
+        dueDate: AutomaticPaymentSchedule.formatDate(dueDate),
+      );
+      await loadLocalData();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Gasto vinculado a la suscripción.')),
+        );
+      }
+    } on StateError catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error.toString().replaceFirst('Bad state: ', '')),
+          ),
+        );
+      }
+    } finally {
+      _openingSubscriptionPayments.remove(subscriptionId);
+    }
+  }
+
+  Future<Map<String, dynamic>?> _showExistingSubscriptionExpensePicker({
+    required List<Map<String, dynamic>> expenses,
+    required DateTime dueDate,
+  }) {
+    var searchQuery = '';
+    return showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) {
+          final normalizedQuery = searchQuery.trim().toLowerCase();
+          final filteredExpenses = expenses.where((expense) {
+            if (normalizedQuery.isEmpty) return true;
+            final searchable = [
+              expense['description'],
+              expense['storeName'],
+              expense['category'],
+              expense['account'],
+              expense['date'],
+              expense['amount'],
+            ].whereType<Object>().join(' ').toLowerCase();
+            return searchable.contains(normalizedQuery);
+          }).toList();
+
+          return SafeArea(
+            child: SizedBox(
+              height: MediaQuery.sizeOf(sheetContext).height * 0.78,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  16,
+                  16,
+                  MediaQuery.viewInsetsOf(sheetContext).bottom + 16,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Vincular gasto existente',
+                      style: Theme.of(sheetContext).textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Se asociará al vencimiento del '
+                      '${DateFormat('dd/MM/yyyy').format(dueDate)}.',
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      autofocus: false,
+                      decoration: const InputDecoration(
+                        prefixIcon: Icon(Icons.search),
+                        labelText: 'Buscar gasto',
+                      ),
+                      onChanged: (value) {
+                        setSheetState(() => searchQuery = value);
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: filteredExpenses.isEmpty
+                          ? Center(
+                              child: Text(
+                                expenses.isEmpty
+                                    ? 'No hay gastos disponibles para vincular.'
+                                    : 'No se encontraron gastos.',
+                                textAlign: TextAlign.center,
+                              ),
+                            )
+                          : ListView.builder(
+                              itemCount: filteredExpenses.length,
+                              itemBuilder: (context, index) {
+                                final expense = filteredExpenses[index];
+                                final description =
+                                    (expense['description'] as String?)?.trim();
+                                final storeName =
+                                    (expense['storeName'] as String?)?.trim();
+                                final category =
+                                    (expense['category'] as String?)?.trim();
+                                final title = description?.isNotEmpty == true
+                                    ? description!
+                                    : storeName?.isNotEmpty == true
+                                    ? storeName!
+                                    : category?.isNotEmpty == true
+                                    ? category!
+                                    : 'Gasto';
+                                final date = DateTime.tryParse(
+                                  expense['date'] as String? ?? '',
+                                );
+                                final dateLabel = date == null
+                                    ? expense['date'] as String? ?? ''
+                                    : DateFormat('dd/MM/yyyy').format(date);
+                                final currency =
+                                    expense['currency'] as String? ?? 'PEN';
+                                final subtitleParts = [
+                                  dateLabel,
+                                  if (category?.isNotEmpty == true) category,
+                                  if ((expense['account'] as String?)
+                                          ?.isNotEmpty ==
+                                      true)
+                                    expense['account'] as String,
+                                ];
+
+                                return ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  title: Text(
+                                    title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    subtitleParts.join(' • '),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  trailing: Text(
+                                    _format(
+                                      expense['amount'] as num? ?? 0,
+                                      currency,
+                                    ),
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  onTap: () =>
+                                      Navigator.pop(sheetContext, expense),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   void _applyQuickAction(String action) {
@@ -108,6 +449,81 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
+  Future<void> _openAiAssistant() async {
+    if (isLoading) return;
+
+    if (!await AiFinancialAssistantService.hasConsent()) {
+      if (!mounted) return;
+      final accepted = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Asistente financiero con IA'),
+          content: const SingleChildScrollView(
+            child: Text(
+              'Para responder consultas personalizadas, la app enviará tu '
+              'pregunta y un contexto financiero reducido a Groq a través de '
+              'la API autenticada. El contexto puede incluir movimientos '
+              'recientes (fecha, importe, categoría y comercio), saldos y tipo '
+              'de cuentas, categoría y valor de bienes, nombres e importes de '
+              'pagos fijos y metas, y montos/estado/fechas de deudas. No se envían '
+              'contraseñas, tokens, ubicaciones, descripciones de movimientos, '
+              'identificadores ni nombres de miembros. El historial de chat '
+              'no se persiste en la app. Consulta las políticas de Groq sobre '
+              'el tratamiento y retención de solicitudes. Los gráficos se '
+              'calculan localmente. '
+              'Puedes revocar el permiso desde el asistente; revocarlo no '
+              'retira información ya enviada al proveedor.',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Ahora no'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Acepto y continuar'),
+            ),
+          ],
+        ),
+      );
+      if (accepted != true) return;
+      await AiFinancialAssistantService.setConsent(true);
+    }
+
+    if (!mounted) return;
+    final scopedTransactions = allTransactions
+        .cast<Map<String, dynamic>>()
+        .where((transaction) {
+          final isHousehold =
+              transaction['isHousehold'] == true ||
+              transaction['isHousehold'] == 1;
+          return currentScope == 'ALL' ||
+              (currentScope == 'HOUSEHOLD' && isHousehold) ||
+              (currentScope == 'PERSONAL' && !isHousehold);
+        })
+        .map(Map<String, dynamic>.from)
+        .toList();
+
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => AiAssistantScreen(
+          transactions: scopedTransactions,
+          accounts: accounts.cast<Map<String, dynamic>>(),
+          assets: assets.cast<Map<String, dynamic>>(),
+          subscriptions: subscriptions.cast<Map<String, dynamic>>(),
+          savingsGoals: savingsGoals.cast<Map<String, dynamic>>(),
+          debts: personalDebts,
+          scope: currentScope,
+          onRevokeConsent: () async {
+            await AiFinancialAssistantService.setConsent(false);
+            if (mounted) Navigator.of(context).pop();
+          },
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     PaymentNotificationService.onNotificationTap = null;
@@ -118,8 +534,11 @@ class _MainScreenState extends State<MainScreen> {
   @override
   void didUpdateWidget(covariant MainScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.quickAction != null && widget.quickAction != oldWidget.quickAction) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _applyQuickAction(widget.quickAction!));
+    if (widget.quickAction != null &&
+        widget.quickAction != oldWidget.quickAction) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _applyQuickAction(widget.quickAction!),
+      );
     }
   }
 
@@ -133,11 +552,13 @@ class _MainScreenState extends State<MainScreen> {
     try {
       final localCategories = await LocalDbService.getLocalCategories();
       final localProfile = await LocalDbService.getLocalHouseholdProfile();
-      final activeMemberId =
-          await LocalDbService.getActiveHouseholdMemberId(localProfile);
+      final activeMemberId = await LocalDbService.getActiveHouseholdMemberId(
+        localProfile,
+      );
       localProfile['activeMemberId'] = activeMemberId;
-      final localAccounts =
-          await LocalDbService.getLocalAccountsForMember(activeMemberId);
+      final localAccounts = await LocalDbService.getLocalAccountsForMember(
+        activeMemberId,
+      );
       try {
         automaticPaymentsCreated =
             await LocalDbService.processDueAutomaticPayments(
@@ -171,6 +592,7 @@ class _MainScreenState extends State<MainScreen> {
       final localSubscriptions = await LocalDbService.getLocalSubscriptions();
       try {
         await PaymentNotificationService.synchronize(localSubscriptions);
+        await PaymentNotificationService.synchronizeCardPayments(localAccounts);
       } catch (error, stackTrace) {
         debugPrint('No se pudieron programar los avisos: $error');
         debugPrintStack(stackTrace: stackTrace);
@@ -178,26 +600,77 @@ class _MainScreenState extends State<MainScreen> {
       }
       final localSavingsGoals = await LocalDbService.getLocalSavingsGoals();
       final localPersonalDebts = await LocalDbService.getLocalPersonalDebts();
+      final reimbursementsByExpense = {
+        for (final debt in localPersonalDebts)
+          if (debt['expenseTransactionId'] != null)
+            debt['expenseTransactionId']: debt,
+      };
       final month = DateFormat('yyyy-MM').format(DateTime.now());
-      final monthlyTransactions = visibleTransactions.where(
-        (transaction) => (transaction['date'] as String).startsWith(month),
-      );
+      final monthlyTransactions = visibleTransactions
+          .where(
+            (transaction) => (transaction['date'] as String).startsWith(month),
+          )
+          .toList();
       final householdMembers =
           localProfile['members'] as List<Map<String, dynamic>>;
       final activeMember = householdMembers.firstWhere(
         (member) => member['id'] == activeMemberId,
         orElse: () => {'name': localProfile['ownerName']},
       );
-      final localSettlement =
-          await LocalDbService.getLocalHouseholdSettlement(
-            householdProfile: localProfile,
+      final localSettlement = await LocalDbService.getLocalHouseholdSettlement(
+        householdProfile: localProfile,
+      );
+      final localHouseholdDebts = await LocalDbService.getLocalHouseholdDebts(
+        householdProfile: localProfile,
+      );
+      final liquidBalancesByCurrency = <String, num>{};
+      for (final account in localAccounts) {
+        final isCredit = (account['type'] as String? ?? '')
+            .toLowerCase()
+            .contains('crédito');
+        final available =
+            account['availableForUse'] == null ||
+            account['availableForUse'] == 1 ||
+            account['availableForUse'] == true;
+        if (isCredit || !available) continue;
+        final currency = account['currency'] as String? ?? 'PEN';
+        liquidBalancesByCurrency[currency] =
+            (liquidBalancesByCurrency[currency] ?? 0) +
+            (account['balance'] as num);
+      }
+      Map<String, num> monthlyTotalsByCurrency(String type) {
+        final totals = <String, num>{};
+        for (final transaction in monthlyTransactions.where(
+          (transaction) => transaction['type'] == type,
+        )) {
+          final account = localAccounts.firstWhere(
+            (account) => account['id'] == transaction['accountId'],
+            orElse: () => {'currency': transaction['currency'] ?? 'PEN'},
+          );
+          final currency = account['currency'] as String? ?? 'PEN';
+          final amount =
+              (transaction['accountAmount'] as num?) ??
+              (transaction['amount'] as num);
+          totals[currency] = (totals[currency] ?? 0) + amount;
+        }
+        return totals;
+      }
+
+      final creditCardDebtsByCurrency =
+          FinancialSummaryService.calculateCreditCardDebtByTransactionCurrency(
+            accounts: localAccounts,
+            transactions: visibleTransactions.toList(),
           );
       final localSummary = {
         'liquidBalance': localAccounts
             .where(
-              (account) => !(account['type'] as String).toLowerCase().contains(
-                'crédito',
-              ),
+              (account) =>
+                  !(account['type'] as String).toLowerCase().contains(
+                    'crédito',
+                  ) &&
+                  (account['availableForUse'] == null ||
+                      account['availableForUse'] == 1 ||
+                      account['availableForUse'] == true),
             )
             .fold<num>(
               0,
@@ -207,22 +680,14 @@ class _MainScreenState extends State<MainScreen> {
           accounts: localAccounts,
           transactions: visibleTransactions.toList(),
         ),
+        'liquidBalancesByCurrency': liquidBalancesByCurrency,
+        'creditCardDebtsByCurrency': creditCardDebtsByCurrency,
         'totalAssetsValue': localAssets.fold<num>(
           0,
           (total, asset) => total + (asset['currentEstimatedValue'] as num),
         ),
-        'monthlyIncome': monthlyTransactions
-            .where((transaction) => transaction['type'] == 'INCOME')
-            .fold<num>(
-              0,
-              (total, transaction) => total + (transaction['amount'] as num),
-            ),
-        'monthlyExpense': monthlyTransactions
-            .where((transaction) => transaction['type'] == 'EXPENSE')
-            .fold<num>(
-              0,
-              (total, transaction) => total + (transaction['amount'] as num),
-            ),
+        'monthlyIncomeByCurrency': monthlyTotalsByCurrency('INCOME'),
+        'monthlyExpenseByCurrency': monthlyTotalsByCurrency('EXPENSE'),
       };
 
       if (!mounted) return;
@@ -241,14 +706,23 @@ class _MainScreenState extends State<MainScreen> {
           .map(
             (transaction) => {
               ...transaction,
+              'linkedReimbursement': reimbursementsByExpense[transaction['id']],
               'isHousehold':
                   transaction['isHousehold'] == 1 ||
                   transaction['isHousehold'] == true,
+              'isHouseholdShared':
+                  transaction['isHouseholdShared'] == 1 ||
+                  transaction['isHouseholdShared'] == true,
             },
           )
           .toList();
       this.allTransactions = visibleTransactions
-          .map((transaction) => {...transaction})
+          .map(
+            (transaction) => {
+              ...transaction,
+              'linkedReimbursement': reimbursementsByExpense[transaction['id']],
+            },
+          )
           .toList();
       assets = localAssets
           .map(
@@ -261,10 +735,11 @@ class _MainScreenState extends State<MainScreen> {
       subscriptions = localSubscriptions;
       savingsGoals = localSavingsGoals;
       personalDebts = localPersonalDebts;
+      householdDebts = localHouseholdDebts;
       localHouseholdProfile = localProfile;
       initialData = {
         ...cachedProfile,
-         'user': {'fullName': activeMember['name']},
+        'user': {'fullName': activeMember['name']},
         'household': {
           'id': localProfile['id'],
           'name': localProfile['name'],
@@ -307,13 +782,57 @@ class _MainScreenState extends State<MainScreen> {
     return '$symbol ${NumberFormat("#,##0.00", "es_PE").format(val ?? 0)}';
   }
 
+  String _formatCurrencyTotals(Object? rawTotals) {
+    if (rawTotals is! Map) return _format(0);
+    final totals =
+        rawTotals.entries
+            .where((entry) => entry.value is num && (entry.value as num) != 0)
+            .toList()
+          ..sort((a, b) => a.key.toString().compareTo(b.key.toString()));
+    if (totals.isEmpty) return _format(0);
+    return totals
+        .map((entry) => _format(entry.value as num, entry.key as String))
+        .join(' · ');
+  }
+
   void _showTransactionDetail(Map<String, dynamic> transaction) {
     final rawItems = transaction['itemsJson'] as String?;
     final items = rawItems == null
         ? <dynamic>[]
         : jsonDecode(rawItems) as List<dynamic>;
-    final isIncome = transaction['type'] == 'INCOME';
+    final isIncome =
+        transaction['type'] == 'INCOME' ||
+        transaction['type'] == 'REIMBURSEMENT';
+    final isReimbursement = transaction['type'] == 'REIMBURSEMENT';
+    final isTransfer = transaction['transferId'] != null;
+    final rawLinkedReimbursement = transaction['linkedReimbursement'];
+    final linkedReimbursement = rawLinkedReimbursement is Map
+        ? rawLinkedReimbursement
+        : null;
+    final reimbursementTotal =
+        (linkedReimbursement?['amount'] as num?)?.toDouble() ?? 0;
+    final reimbursementPaid =
+        (linkedReimbursement?['paidAmount'] as num?)?.toDouble() ?? 0;
+    final reimbursementRemaining = (reimbursementTotal - reimbursementPaid)
+        .clamp(0, reimbursementTotal)
+        .toDouble();
     final currency = transaction['currency'] as String? ?? 'PEN';
+    final reimbursementCurrency =
+        linkedReimbursement?['currency'] as String? ?? currency;
+    final reimbursementStatus = reimbursementRemaining <= 0.005
+        ? 'Reembolsado ${_format(reimbursementTotal, reimbursementCurrency)}'
+        : '${reimbursementPaid > 0 ? 'Recibido ${_format(reimbursementPaid, reimbursementCurrency)} • ' : ''}Pendiente ${_format(reimbursementRemaining, reimbursementCurrency)}';
+    final accountCurrency =
+        accounts.cast<Map<String, dynamic>>().firstWhere(
+              (account) => account['id'] == transaction['accountId'],
+              orElse: () => {'currency': currency},
+            )['currency']
+            as String? ??
+        currency;
+    final displayAmount = isTransfer
+        ? transaction['accountAmount'] as num? ?? transaction['amount'] as num
+        : transaction['amount'] as num;
+    final displayCurrency = isTransfer ? accountCurrency : currency;
 
     showModalBottomSheet<void>(
       context: context,
@@ -334,7 +853,7 @@ class _MainScreenState extends State<MainScreen> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '${isIncome ? '+' : '-'}${_format(transaction['amount'] as num, currency)}',
+                  '${isIncome ? '+' : '-'}${_format(displayAmount, displayCurrency)}',
                   style: TextStyle(
                     color: isIncome
                         ? AppColors.pastelMint
@@ -343,6 +862,33 @@ class _MainScreenState extends State<MainScreen> {
                     fontWeight: FontWeight.bold,
                   ),
                 ),
+                if (transaction['exchangeRate'] != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Tipo de cambio ${transaction['exchangeRateSource'] == 'DAILY' ? 'del día' : 'manual'}: 1 $currency = ${transaction['exchangeRate']} $accountCurrency',
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    isTransfer
+                        ? 'Monto de la transferencia: ${_format(transaction['amount'] as num, currency)}'
+                        : 'Aplicado: ${_format(transaction['accountAmount'] as num? ?? transaction['amount'] as num, accountCurrency)}',
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                  if (transaction['exchangeRateSource'] == 'DAILY' &&
+                      transaction['exchangeRateProvider'] != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      'Fuente: ${transaction['exchangeRateProvider']}',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                    if (transaction['exchangeRateDate'] != null)
+                      Text(
+                        'Cotización efectiva: ${transaction['exchangeRateDate']}',
+                        style: Theme.of(ctx).textTheme.bodySmall,
+                      ),
+                  ],
+                ],
                 const Divider(height: 24),
                 FutureBuilder<List<Map<String, dynamic>>>(
                   future: LocalDbService.getLocalAttachments(
@@ -350,7 +896,8 @@ class _MainScreenState extends State<MainScreen> {
                     entityId: transaction['id'] as int,
                   ),
                   builder: (context, snapshot) {
-                    final attachments = snapshot.data ?? const <Map<String, dynamic>>[];
+                    final attachments =
+                        snapshot.data ?? const <Map<String, dynamic>>[];
                     return Column(
                       children: [
                         Row(
@@ -365,45 +912,85 @@ class _MainScreenState extends State<MainScreen> {
                             ),
                             TextButton.icon(
                               onPressed: () async {
-                                await _addAttachments('TRANSACTION', transaction['id'] as int);
+                                await _addAttachments(
+                                  'TRANSACTION',
+                                  transaction['id'] as int,
+                                );
                                 if (ctx.mounted) Navigator.pop(ctx);
-                                if (mounted) _showTransactionDetail(transaction);
+                                if (mounted)
+                                  _showTransactionDetail(transaction);
                               },
                               icon: const Icon(Icons.attach_file),
                               label: const Text('Adjuntar'),
                             ),
                           ],
                         ),
-                        ...attachments.map((file) => ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: Icon(
-                            (file['mimeType'] as String? ?? '').startsWith('image/')
-                                ? Icons.image_outlined
-                                : Icons.description_outlined,
+                        ...attachments.map(
+                          (file) => ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              _isImageAttachment(file)
+                                  ? Icons.image_outlined
+                                  : Icons.description_outlined,
+                            ),
+                            title: Text(file['fileName'] as String),
+                            onTap: () => _viewAttachment(file),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  tooltip: 'Ver archivo',
+                                  icon: const Icon(Icons.visibility_outlined),
+                                  onPressed: () => _viewAttachment(file),
+                                ),
+                                IconButton(
+                                  tooltip: 'Eliminar archivo',
+                                  icon: const Icon(Icons.delete_outline),
+                                  onPressed: () async {
+                                    await LocalDbService.deleteLocalAttachment(
+                                      file['id'] as int,
+                                    );
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                    if (mounted) {
+                                      _showTransactionDetail(transaction);
+                                    }
+                                  },
+                                ),
+                              ],
+                            ),
                           ),
-                          title: Text(file['fileName'] as String),
-                          trailing: IconButton(
-                            icon: const Icon(Icons.delete_outline),
-                            onPressed: () async {
-                              await LocalDbService.deleteLocalAttachment(file['id'] as int);
-                              if (ctx.mounted) Navigator.pop(ctx);
-                              if (mounted) _showTransactionDetail(transaction);
-                            },
-                          ),
-                        )),
+                        ),
                       ],
                     );
                   },
                 ),
                 _transactionDetailRow('Fecha', transaction['date']),
-                _transactionDetailRow('Tipo', isIncome ? 'Ingreso' : 'Gasto'),
+                _transactionDetailRow(
+                  'Tipo',
+                  isReimbursement
+                      ? 'Reembolso'
+                      : isIncome
+                      ? 'Ingreso'
+                      : 'Gasto',
+                ),
+                if (linkedReimbursement != null)
+                  _transactionDetailRow(
+                    'Reembolso',
+                    '${linkedReimbursement['creditorName']} • $reimbursementStatus',
+                  ),
                 _transactionDetailRow('Categoría', transaction['category']),
-                _transactionDetailRow('Medio', transaction['transactionMethod']),
+                _transactionDetailRow(
+                  'Medio',
+                  transaction['transactionMethod'],
+                ),
                 _transactionDetailRow(
                   'Cuenta / tarjeta',
                   transaction['account'],
                 ),
-                _transactionDetailRow('Cuenta relacionada', transaction['transferAccountId']),
+                _transactionDetailRow(
+                  'Cuenta relacionada',
+                  transaction['transferAccountId'],
+                ),
                 _transactionDetailRow(
                   'Tienda / fuente',
                   transaction['storeName'],
@@ -438,6 +1025,81 @@ class _MainScreenState extends State<MainScreen> {
                       ),
                     );
                   }),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    if (transaction['transferId'] == null && !isReimbursement)
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            if (mounted) {
+                              _showTxDialog(
+                                prefilledData: Map<String, dynamic>.from(
+                                  transaction,
+                                ),
+                              );
+                            }
+                          },
+                          icon: const Icon(Icons.edit_outlined),
+                          label: const Text('Editar'),
+                        ),
+                      ),
+                    if (transaction['transferId'] == null && !isReimbursement)
+                      const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          foregroundColor: AppColors.pastelCoral,
+                        ),
+                        onPressed: () async {
+                          final linkedDescription =
+                              transaction['transferId'] != null
+                              ? 'La transferencia completa se eliminará y se corregirán los saldos de ambas cuentas.'
+                              : transaction['installmentPlanId'] != null &&
+                                    transaction['type'] == 'EXPENSE'
+                              ? 'También se eliminarán los abonos registrados para este plan y se corregirá el saldo de la cuenta.'
+                              : isReimbursement
+                              ? 'El saldo de la cuenta se corregirá y el monto volverá a quedar pendiente en la deuda.'
+                              : 'El saldo de la cuenta y la división del hogar se recalcularán automáticamente.';
+                          final confirmed = await showDialog<bool>(
+                            context: context,
+                            builder: (dialogContext) => AlertDialog(
+                              title: const Text('¿Eliminar movimiento?'),
+                              content: Text(
+                                'Esta acción no se puede deshacer. $linkedDescription',
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () =>
+                                      Navigator.pop(dialogContext, false),
+                                  child: const Text('Cancelar'),
+                                ),
+                                FilledButton(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: AppColors.pastelCoral,
+                                  ),
+                                  onPressed: () =>
+                                      Navigator.pop(dialogContext, true),
+                                  child: const Text('Eliminar'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (confirmed != true) return;
+                          await LocalDbService.deleteLocalTransaction(
+                            transaction['id'] as int,
+                          );
+                          if (!ctx.mounted) return;
+                          Navigator.pop(ctx);
+                          await loadLocalData();
+                        },
+                        icon: const Icon(Icons.delete_outline),
+                        label: const Text('Eliminar'),
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -455,12 +1117,14 @@ class _MainScreenState extends State<MainScreen> {
             ListTile(
               leading: const Icon(Icons.camera_alt_outlined),
               title: const Text('Tomar foto'),
-              onTap: () async => Navigator.pop(ctx, await AttachmentService.takePhoto()),
+              onTap: () async =>
+                  Navigator.pop(ctx, await AttachmentService.takePhoto()),
             ),
             ListTile(
               leading: const Icon(Icons.upload_file_outlined),
               title: const Text('Elegir foto o documento'),
-              onTap: () async => Navigator.pop(ctx, await AttachmentService.pickFiles()),
+              onTap: () async =>
+                  Navigator.pop(ctx, await AttachmentService.pickFiles()),
             ),
           ],
         ),
@@ -478,6 +1142,94 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
+  bool _isImageAttachment(Map<String, dynamic> attachment) {
+    final mimeType = attachment['mimeType'] as String? ?? '';
+    final fileName = attachment['fileName'] as String? ?? '';
+    final extension = fileName.split('.').last.toLowerCase();
+    return mimeType.startsWith('image/') ||
+        const {'jpg', 'jpeg', 'png'}.contains(extension);
+  }
+
+  Future<void> _viewAttachment(Map<String, dynamic> attachment) async {
+    final filePath = attachment['filePath'] as String?;
+    if (filePath == null || !await File(filePath).exists()) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('El archivo adjunto no está disponible.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (_isImageAttachment(attachment)) {
+      if (!mounted) return;
+      final fileName = attachment['fileName'] as String? ?? 'Imagen adjunta';
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => Dialog(
+          child: SizedBox(
+            width: MediaQuery.sizeOf(ctx).width * 0.9,
+            height: MediaQuery.sizeOf(ctx).height * 0.8,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(left: 16, top: 8, right: 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          fileName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(ctx).textTheme.titleMedium,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Cerrar',
+                        onPressed: () => Navigator.pop(ctx),
+                        icon: const Icon(Icons.close),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: InteractiveViewer(
+                    child: Image.file(
+                      File(filePath),
+                      fit: BoxFit.contain,
+                      errorBuilder: (context, error, stackTrace) =>
+                          const Center(
+                            child: Text('No se pudo cargar la imagen adjunta.'),
+                          ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
+    final result = await OpenFilex.open(filePath);
+    if (result.type != ResultType.done && mounted) {
+      final message = switch (result.type) {
+        ResultType.fileNotFound => 'No se encontró el documento adjunto.',
+        ResultType.noAppToOpen =>
+          'No hay una aplicación para abrir este documento.',
+        ResultType.permissionDenied =>
+          'No hay permiso para abrir este documento.',
+        _ => 'No se pudo abrir el documento adjunto.',
+      };
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   void _showEntityAttachments(String entityType, int entityId, String title) {
     showModalBottomSheet<void>(
       context: context,
@@ -486,7 +1238,10 @@ class _MainScreenState extends State<MainScreen> {
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: FutureBuilder<List<Map<String, dynamic>>>(
-            future: LocalDbService.getLocalAttachments(entityType: entityType, entityId: entityId),
+            future: LocalDbService.getLocalAttachments(
+              entityType: entityType,
+              entityId: entityId,
+            ),
             builder: (ctx, snapshot) {
               final files = snapshot.data ?? const <Map<String, dynamic>>[];
               return Column(
@@ -495,20 +1250,47 @@ class _MainScreenState extends State<MainScreen> {
                 children: [
                   Text(title, style: Theme.of(ctx).textTheme.titleLarge),
                   const SizedBox(height: 12),
-                  if (files.isEmpty) const Text('Aún no hay fotos ni documentos asociados.'),
-                  ...files.map((file) => ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon((file['mimeType'] as String? ?? '').startsWith('image/') ? Icons.image_outlined : Icons.description_outlined),
-                    title: Text(file['fileName'] as String),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.delete_outline),
-                      onPressed: () async {
-                        await LocalDbService.deleteLocalAttachment(file['id'] as int);
-                        if (ctx.mounted) Navigator.pop(ctx);
-                        if (mounted) _showEntityAttachments(entityType, entityId, title);
-                      },
+                  if (files.isEmpty)
+                    const Text('Aún no hay fotos ni documentos asociados.'),
+                  ...files.map(
+                    (file) => ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        _isImageAttachment(file)
+                            ? Icons.image_outlined
+                            : Icons.description_outlined,
+                      ),
+                      title: Text(file['fileName'] as String),
+                      onTap: () => _viewAttachment(file),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Ver archivo',
+                            icon: const Icon(Icons.visibility_outlined),
+                            onPressed: () => _viewAttachment(file),
+                          ),
+                          IconButton(
+                            tooltip: 'Eliminar archivo',
+                            icon: const Icon(Icons.delete_outline),
+                            onPressed: () async {
+                              await LocalDbService.deleteLocalAttachment(
+                                file['id'] as int,
+                              );
+                              if (ctx.mounted) Navigator.pop(ctx);
+                              if (mounted) {
+                                _showEntityAttachments(
+                                  entityType,
+                                  entityId,
+                                  title,
+                                );
+                              }
+                            },
+                          ),
+                        ],
+                      ),
                     ),
-                  )),
+                  ),
                   const SizedBox(height: 8),
                   SizedBox(
                     width: double.infinity,
@@ -516,7 +1298,8 @@ class _MainScreenState extends State<MainScreen> {
                       onPressed: () async {
                         await _addAttachments(entityType, entityId);
                         if (ctx.mounted) Navigator.pop(ctx);
-                        if (mounted) _showEntityAttachments(entityType, entityId, title);
+                        if (mounted)
+                          _showEntityAttachments(entityType, entityId, title);
                       },
                       icon: const Icon(Icons.attach_file),
                       label: const Text('Agregar foto o documento'),
@@ -553,11 +1336,11 @@ class _MainScreenState extends State<MainScreen> {
   Future<void> _showSettleDebtDialog(Map<String, dynamic> debt) async {
     final profile = localHouseholdProfile;
     if (profile == null) return;
-    final householdMembers =
-        (profile['members'] as List<dynamic>).cast<Map<String, dynamic>>();
+    final householdMembers = (profile['members'] as List<dynamic>)
+        .cast<Map<String, dynamic>>();
     final allAccounts = await LocalDbService.getLocalAccounts();
-    final activeMemberId = profile['activeMemberId'] as String? ??
-        profile['ownerId'] as String;
+    final activeMemberId =
+        profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
     final isActiveOwner = activeMemberId == profile['ownerId'];
     List<Map<String, dynamic>> payerAccountsFor(String memberId) {
       return allAccounts.where((account) {
@@ -567,6 +1350,7 @@ class _MainScreenState extends State<MainScreen> {
             (isActiveOwner || activeMemberId == memberId || isShared);
       }).toList();
     }
+
     List<Map<String, dynamic>> receiverAccountsFor(String memberId) {
       return allAccounts.where((account) {
         final isShared = account['isShared'] == 1;
@@ -574,9 +1358,12 @@ class _MainScreenState extends State<MainScreen> {
         final allowsPayments = account['allowHouseholdPayments'] == 1;
         return isShared ||
             (isOwner &&
-                (isActiveOwner || activeMemberId == memberId || allowsPayments));
+                (isActiveOwner ||
+                    activeMemberId == memberId ||
+                    allowsPayments));
       }).toList();
     }
+
     final incomeCategories = categories
         .where((category) => category['type'] == 'INCOME')
         .cast<Map<String, dynamic>>()
@@ -590,7 +1377,9 @@ class _MainScreenState extends State<MainScreen> {
         expenseCategories.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Necesitas cuentas y categorías para registrar el pago.'),
+          content: Text(
+            'Necesitas cuentas y categorías para registrar el pago.',
+          ),
         ),
       );
       return;
@@ -623,10 +1412,12 @@ class _MainScreenState extends State<MainScreen> {
     );
     final noteCtrl = TextEditingController();
     final externalPayerCtrl = TextEditingController();
-    String memberName(String id) => householdMembers.firstWhere(
-          (member) => member['id'] == id,
-          orElse: () => {'name': 'Miembro'},
-        )['name'] as String;
+    String memberName(String id) =>
+        householdMembers.firstWhere(
+              (member) => member['id'] == id,
+              orElse: () => {'name': 'Miembro'},
+            )['name']
+            as String;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -641,9 +1432,7 @@ class _MainScreenState extends State<MainScreen> {
           ),
           child: Material(
             color: Theme.of(ctx).cardColor,
-            borderRadius: const BorderRadius.vertical(
-              top: Radius.circular(24),
-            ),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
             child: Padding(
               padding: const EdgeInsets.all(20),
               child: StatefulBuilder(
@@ -652,284 +1441,321 @@ class _MainScreenState extends State<MainScreen> {
                   final receiverAccounts = receiverAccountsFor(receiverId);
                   return SingleChildScrollView(
                     child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Registrar pago de deuda',
-                        style: TextStyle(fontSize: 19, fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 8),
-                      const Text(
-                        'Elige quién paga y quién recibe. No depende de quién abre este formulario.',
-                        style: TextStyle(color: Colors.grey, fontSize: 12),
-                      ),
-                      const SizedBox(height: 14),
-                      SegmentedButton<String>(
-                        segments: const [
-                          ButtonSegment(
-                            value: 'MEMBER',
-                            label: Text('Entre miembros'),
-                            icon: Icon(Icons.people_outline),
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Registrar pago de deuda',
+                          style: TextStyle(
+                            fontSize: 19,
+                            fontWeight: FontWeight.bold,
                           ),
-                          ButtonSegment(
-                            value: 'EXTERNAL',
-                            label: Text('Pago externo'),
-                            icon: Icon(Icons.input_outlined),
-                          ),
-                        ],
-                        selected: {paymentMode},
-                        onSelectionChanged: (selection) =>
-                            setM(() => paymentMode = selection.first),
-                      ),
-                      const SizedBox(height: 12),
-                      if (paymentMode == 'MEMBER') ...[
-                      DropdownButtonFormField<String>(
-                        value: payerId,
-                        decoration: const InputDecoration(
-                          labelText: 'Persona que paga',
-                          prefixIcon: Icon(Icons.person_outline),
                         ),
-                        items: householdMembers
-                            .map(
-                              (member) => DropdownMenuItem<String>(
-                                value: member['id'] as String,
-                                child: Text(member['name'] as String),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (value) {
-                          if (value == null) return;
-                          final available = payerAccountsFor(value);
-                          if (available.isEmpty) return;
-                          setM(() {
-                            payerId = value;
-                            payerAccountId = available.first['id'] as int;
-                          });
-                        },
-                      ),
-                      const SizedBox(height: 10),
-                      ] else ...[
-                        TextField(
-                          controller: externalPayerCtrl,
+                        const SizedBox(height: 8),
+                        const Text(
+                          'Elige quién paga y quién recibe. No depende de quién abre este formulario.',
+                          style: TextStyle(color: Colors.grey, fontSize: 12),
+                        ),
+                        const SizedBox(height: 14),
+                        SegmentedButton<String>(
+                          segments: const [
+                            ButtonSegment(
+                              value: 'MEMBER',
+                              label: Text('Entre miembros'),
+                              icon: Icon(Icons.people_outline),
+                            ),
+                            ButtonSegment(
+                              value: 'EXTERNAL',
+                              label: Text('Pago externo'),
+                              icon: Icon(Icons.input_outlined),
+                            ),
+                          ],
+                          selected: {paymentMode},
+                          onSelectionChanged: (selection) =>
+                              setM(() => paymentMode = selection.first),
+                        ),
+                        const SizedBox(height: 12),
+                        if (paymentMode == 'MEMBER') ...[
+                          DropdownButtonFormField<String>(
+                            value: payerId,
+                            decoration: const InputDecoration(
+                              labelText: 'Persona que paga',
+                              prefixIcon: Icon(Icons.person_outline),
+                            ),
+                            items: householdMembers
+                                .map(
+                                  (member) => DropdownMenuItem<String>(
+                                    value: member['id'] as String,
+                                    child: Text(member['name'] as String),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (value) {
+                              if (value == null) return;
+                              final available = payerAccountsFor(value);
+                              if (available.isEmpty) return;
+                              setM(() {
+                                payerId = value;
+                                payerAccountId = available.first['id'] as int;
+                              });
+                            },
+                          ),
+                          const SizedBox(height: 10),
+                        ] else ...[
+                          TextField(
+                            controller: externalPayerCtrl,
+                            decoration: const InputDecoration(
+                              labelText: 'Quién realizó el pago',
+                              hintText: 'Ej: Lu, Carlos o una persona externa',
+                              prefixIcon: Icon(Icons.person_outline),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
+                        DropdownButtonFormField<String>(
+                          value: receiverId,
                           decoration: const InputDecoration(
-                            labelText: 'Quién realizó el pago',
-                            hintText: 'Ej: Lu, Carlos o una persona externa',
-                            prefixIcon: Icon(Icons.person_outline),
+                            labelText: 'Persona que recibe',
+                            prefixIcon: Icon(Icons.person_add_alt_1_outlined),
+                          ),
+                          items: householdMembers
+                              .map(
+                                (member) => DropdownMenuItem<String>(
+                                  value: member['id'] as String,
+                                  child: Text(member['name'] as String),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (value) {
+                            if (value == null) return;
+                            final available = receiverAccountsFor(value);
+                            if (available.isEmpty) return;
+                            setM(() {
+                              receiverId = value;
+                              receiverAccountId = available.first['id'] as int;
+                            });
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: amountCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true,
+                          ),
+                          decoration: const InputDecoration(
+                            labelText: 'Monto pagado',
+                            prefixIcon: Icon(Icons.payments_outlined),
                           ),
                         ),
                         const SizedBox(height: 10),
-                      ],
-                      DropdownButtonFormField<String>(
-                        value: receiverId,
-                        decoration: const InputDecoration(
-                          labelText: 'Persona que recibe',
-                          prefixIcon: Icon(Icons.person_add_alt_1_outlined),
-                        ),
-                        items: householdMembers
-                            .map(
-                              (member) => DropdownMenuItem<String>(
-                                value: member['id'] as String,
-                                child: Text(member['name'] as String),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (value) {
-                          if (value == null) return;
-                          final available = receiverAccountsFor(value);
-                          if (available.isEmpty) return;
-                          setM(() {
-                            receiverId = value;
-                            receiverAccountId = available.first['id'] as int;
-                          });
-                        },
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: amountCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'Monto pagado',
-                          prefixIcon: Icon(Icons.payments_outlined),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.calendar_today_outlined),
-                        title: const Text('Fecha del pago'),
-                        subtitle: Text(
-                          DateFormat('dd/MM/yyyy').format(paymentDate),
-                        ),
-                        trailing: const Icon(Icons.edit_calendar_outlined),
-                        onTap: () async {
-                          final selected = await showDatePicker(
-                            context: ctx,
-                            initialDate: paymentDate,
-                            firstDate: DateTime(2000),
-                            lastDate: DateTime.now(),
-                          );
-                          if (selected != null) {
-                            setM(() => paymentDate = selected);
-                          }
-                        },
-                      ),
-                      const SizedBox(height: 6),
-                      if (paymentMode == 'MEMBER') ...[
-                      DropdownButtonFormField<int>(
-                        value: payerAccountId,
-                        decoration: const InputDecoration(
-                          labelText: 'Cuenta de salida del pagador',
-                          prefixIcon: Icon(Icons.account_balance_wallet_outlined),
-                        ),
-                        items: payerAccounts
-                            .map(
-                              (account) => DropdownMenuItem<int>(
-                                value: account['id'] as int,
-                                child: Text(account['name'] as String),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (value) => setM(() => payerAccountId = value!),
-                      ),
-                      const SizedBox(height: 10),
-                      ],
-                      DropdownButtonFormField<int>(
-                        value: receiverAccountId,
-                        decoration: const InputDecoration(
-                          labelText: 'Cuenta donde ingresa el dinero',
-                          prefixIcon: Icon(Icons.account_balance_outlined),
-                        ),
-                        items: receiverAccounts
-                            .map(
-                              (account) => DropdownMenuItem<int>(
-                                value: account['id'] as int,
-                                child: Text(account['name'] as String),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (value) =>
-                            setM(() => receiverAccountId = value!),
-                      ),
-                      const SizedBox(height: 10),
-                      if (paymentMode == 'MEMBER') ...[
-                      DropdownButtonFormField<int?>(
-                        value: payerCategoryId,
-                        decoration: const InputDecoration(
-                          labelText: 'Categoría del pago',
-                          prefixIcon: Icon(Icons.category_outlined),
-                        ),
-                        items: expenseCategories
-                            .map(
-                              (category) => DropdownMenuItem<int?>(
-                                value: category['id'] as int,
-                                child: Text(category['name'] as String),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (value) =>
-                            setM(() => payerCategoryId = value),
-                      ),
-                      const SizedBox(height: 10),
-                      ],
-                      DropdownButtonFormField<int?>(
-                        value: receiverCategoryId,
-                        decoration: const InputDecoration(
-                          labelText: 'Categoría del ingreso',
-                          prefixIcon: Icon(Icons.trending_up_outlined),
-                        ),
-                        items: incomeCategories
-                            .map(
-                              (category) => DropdownMenuItem<int?>(
-                                value: category['id'] as int,
-                                child: Text(category['name'] as String),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (value) =>
-                            setM(() => receiverCategoryId = value),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: noteCtrl,
-                        decoration: const InputDecoration(
-                          labelText: 'Nota (opcional)',
-                          prefixIcon: Icon(Icons.notes_outlined),
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-                      SizedBox(
-                        width: double.infinity,
-                        child: FilledButton(
-                          onPressed: () async {
-                            final amount = double.tryParse(amountCtrl.text);
-                            if (amount == null || amount <= 0) return;
-                            final receiverAccount = allAccounts.firstWhere(
-                              (account) => account['id'] == receiverAccountId,
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.calendar_today_outlined),
+                          title: const Text('Fecha del pago'),
+                          subtitle: Text(
+                            DateFormat('dd/MM/yyyy').format(paymentDate),
+                          ),
+                          trailing: const Icon(Icons.edit_calendar_outlined),
+                          onTap: () async {
+                            final selected = await showDatePicker(
+                              context: ctx,
+                              initialDate: paymentDate,
+                              firstDate: DateTime(2000),
+                              lastDate: DateTime.now(),
                             );
-                            final receiverCategory = incomeCategories.firstWhere(
-                              (category) => category['id'] == receiverCategoryId,
-                            );
-                            final date = paymentDate.toIso8601String().split('T')[0];
-                            if (paymentMode == 'EXTERNAL') {
-                              final payerName = externalPayerCtrl.text.trim();
-                              if (payerName.isEmpty) return;
-                              await LocalDbService.insertLocalExternalPaymentIncome(
-                                accountId: receiverAccountId,
-                                categoryId: receiverCategoryId,
-                                accountName: receiverAccount['name'] as String,
-                                categoryName: receiverCategory['name'] as String,
-                                amount: amount,
-                                date: date,
-                                payerName: payerName,
-                                receiverName: memberName(receiverId),
-                                memberId: receiverId,
-                                currency:
-                                    receiverAccount['currency'] as String? ?? 'PEN',
-                                note: noteCtrl.text,
-                              );
-                            } else {
-                              if (payerId == receiverId) return;
-                              final payerAccount = allAccounts.firstWhere(
-                                (account) => account['id'] == payerAccountId,
-                              );
-                              final payerCategory = expenseCategories.firstWhere(
-                                (category) => category['id'] == payerCategoryId,
-                              );
-                              await LocalDbService.insertLocalHouseholdSettlement(
-                                householdId: profile['id'] as String,
-                                fromMemberId: payerId,
-                                toMemberId: receiverId,
-                                registeredByMemberId: profile['ownerId'] as String,
-                                amount: amount,
-                                date: date,
-                                payerAccountId: payerAccountId,
-                                payerCategoryId: payerCategoryId,
-                                payerAccountName: payerAccount['name'] as String,
-                                payerCategoryName: payerCategory['name'] as String,
-                                receiverAccountId: receiverAccountId,
-                                receiverCategoryId: receiverCategoryId,
-                                receiverAccountName: receiverAccount['name'] as String,
-                                receiverCategoryName: receiverCategory['name'] as String,
-                                fromName: memberName(payerId),
-                                toName: memberName(receiverId),
-                                currency:
-                                    receiverAccount['currency'] as String? ?? 'PEN',
-                                note: noteCtrl.text.trim().isEmpty
-                                    ? null
-                                    : noteCtrl.text.trim(),
-                              );
+                            if (selected != null) {
+                              setM(() => paymentDate = selected);
                             }
-                            if (!ctx.mounted) return;
-                            Navigator.pop(ctx);
-                            await loadLocalData();
                           },
-                          child: const Text('Guardar pago y movimientos'),
                         ),
-                      ),
-                    ],
+                        const SizedBox(height: 6),
+                        if (paymentMode == 'MEMBER') ...[
+                          DropdownButtonFormField<int>(
+                            value: payerAccountId,
+                            decoration: const InputDecoration(
+                              labelText: 'Cuenta de salida del pagador',
+                              prefixIcon: Icon(
+                                Icons.account_balance_wallet_outlined,
+                              ),
+                            ),
+                            items: payerAccounts
+                                .map(
+                                  (account) => DropdownMenuItem<int>(
+                                    value: account['id'] as int,
+                                    child: Text(account['name'] as String),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (value) =>
+                                setM(() => payerAccountId = value!),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
+                        DropdownButtonFormField<int>(
+                          value: receiverAccountId,
+                          decoration: const InputDecoration(
+                            labelText: 'Cuenta donde ingresa el dinero',
+                            prefixIcon: Icon(Icons.account_balance_outlined),
+                          ),
+                          items: receiverAccounts
+                              .map(
+                                (account) => DropdownMenuItem<int>(
+                                  value: account['id'] as int,
+                                  child: Text(account['name'] as String),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (value) =>
+                              setM(() => receiverAccountId = value!),
+                        ),
+                        const SizedBox(height: 10),
+                        if (paymentMode == 'MEMBER') ...[
+                          DropdownButtonFormField<int?>(
+                            value: payerCategoryId,
+                            decoration: const InputDecoration(
+                              labelText: 'Categoría del pago',
+                              prefixIcon: Icon(Icons.category_outlined),
+                            ),
+                            items: expenseCategories
+                                .map(
+                                  (category) => DropdownMenuItem<int?>(
+                                    value: category['id'] as int,
+                                    child: Text(category['name'] as String),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (value) =>
+                                setM(() => payerCategoryId = value),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
+                        DropdownButtonFormField<int?>(
+                          value: receiverCategoryId,
+                          decoration: const InputDecoration(
+                            labelText: 'Categoría del ingreso',
+                            prefixIcon: Icon(Icons.trending_up_outlined),
+                          ),
+                          items: incomeCategories
+                              .map(
+                                (category) => DropdownMenuItem<int?>(
+                                  value: category['id'] as int,
+                                  child: Text(category['name'] as String),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (value) =>
+                              setM(() => receiverCategoryId = value),
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: noteCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Nota (opcional)',
+                            prefixIcon: Icon(Icons.notes_outlined),
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton(
+                            onPressed: () async {
+                              final amount = double.tryParse(amountCtrl.text);
+                              if (amount == null ||
+                                  amount <= 0 ||
+                                  amount > (debt['amount'] as num) + 0.005) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      'Ingresa un monto mayor que cero y no superior a ${_format(debt['amount'] as num)}.',
+                                    ),
+                                  ),
+                                );
+                                return;
+                              }
+                              final receiverAccount = allAccounts.firstWhere(
+                                (account) => account['id'] == receiverAccountId,
+                              );
+                              final receiverCategory = incomeCategories
+                                  .firstWhere(
+                                    (category) =>
+                                        category['id'] == receiverCategoryId,
+                                  );
+                              final date = paymentDate.toIso8601String().split(
+                                'T',
+                              )[0];
+                              if (paymentMode == 'EXTERNAL') {
+                                final payerName = externalPayerCtrl.text.trim();
+                                if (payerName.isEmpty) return;
+                                await LocalDbService.insertLocalExternalPaymentIncome(
+                                  householdId: profile['id'] as String,
+                                  fromMemberId: payerId,
+                                  toMemberId: receiverId,
+                                  registeredByMemberId:
+                                      profile['ownerId'] as String,
+                                  accountId: receiverAccountId,
+                                  categoryId: receiverCategoryId,
+                                  accountName:
+                                      receiverAccount['name'] as String,
+                                  categoryName:
+                                      receiverCategory['name'] as String,
+                                  amount: amount,
+                                  date: date,
+                                  payerName: payerName,
+                                  receiverName: memberName(receiverId),
+                                  memberId: receiverId,
+                                  currency:
+                                      receiverAccount['currency'] as String? ??
+                                      'PEN',
+                                  note: noteCtrl.text,
+                                );
+                              } else {
+                                if (payerId == receiverId) return;
+                                final payerAccount = allAccounts.firstWhere(
+                                  (account) => account['id'] == payerAccountId,
+                                );
+                                final payerCategory = expenseCategories
+                                    .firstWhere(
+                                      (category) =>
+                                          category['id'] == payerCategoryId,
+                                    );
+                                await LocalDbService.insertLocalHouseholdSettlement(
+                                  householdId: profile['id'] as String,
+                                  fromMemberId: payerId,
+                                  toMemberId: receiverId,
+                                  registeredByMemberId:
+                                      profile['ownerId'] as String,
+                                  amount: amount,
+                                  date: date,
+                                  payerAccountId: payerAccountId,
+                                  payerCategoryId: payerCategoryId,
+                                  payerAccountName:
+                                      payerAccount['name'] as String,
+                                  payerCategoryName:
+                                      payerCategory['name'] as String,
+                                  receiverAccountId: receiverAccountId,
+                                  receiverCategoryId: receiverCategoryId,
+                                  receiverAccountName:
+                                      receiverAccount['name'] as String,
+                                  receiverCategoryName:
+                                      receiverCategory['name'] as String,
+                                  fromName: memberName(payerId),
+                                  toName: memberName(receiverId),
+                                  currency:
+                                      receiverAccount['currency'] as String? ??
+                                      'PEN',
+                                  note: noteCtrl.text.trim().isEmpty
+                                      ? null
+                                      : noteCtrl.text.trim(),
+                                );
+                              }
+                              if (!ctx.mounted) return;
+                              Navigator.pop(ctx);
+                              await loadLocalData();
+                            },
+                            child: const Text('Guardar pago y movimientos'),
+                          ),
+                        ),
+                      ],
                     ),
                   );
                 },
@@ -987,6 +1813,16 @@ class _MainScreenState extends State<MainScreen> {
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.auto_awesome_outlined),
+            tooltip: 'Asistente financiero con IA',
+            onPressed: isLoading ? null : _openAiAssistant,
+          ),
+          IconButton(
+            icon: const Icon(Icons.add_circle_outline),
+            tooltip: 'Agregar',
+            onPressed: _showAddModal,
+          ),
+          IconButton(
             icon: const Icon(Icons.settings_outlined),
             tooltip: 'Configuración',
             onPressed: _showSettingsScreen,
@@ -1039,11 +1875,6 @@ class _MainScreenState extends State<MainScreen> {
                         selectedIcon: Icon(Icons.inventory_2),
                         label: Text('Patrimonio'),
                       ),
-                      NavigationRailDestination(
-                        icon: Icon(Icons.category_outlined),
-                        selectedIcon: Icon(Icons.category),
-                        label: Text('Categorías'),
-                      ),
                     ],
                   ),
                 Expanded(
@@ -1055,7 +1886,6 @@ class _MainScreenState extends State<MainScreen> {
                       _buildAccountsTab(isWide),
                       _buildPlanningTab(isWide),
                       _buildAssetsTab(isWide),
-                      _buildCategoriesTab(isWide),
                     ][currentIndex],
                   ),
                 ),
@@ -1087,20 +1917,7 @@ class _MainScreenState extends State<MainScreen> {
                   selectedIcon: Icon(Icons.inventory_2),
                   label: 'Patrimonio',
                 ),
-                NavigationDestination(
-                  icon: Icon(Icons.category_outlined),
-                  selectedIcon: Icon(Icons.category),
-                  label: 'Categorías',
-                ),
               ],
-            ),
-      floatingActionButton: isWide
-          ? null
-          : FloatingActionButton(
-              backgroundColor: AppColors.pastelSage,
-              foregroundColor: Colors.white,
-              onPressed: _showAddModal,
-              child: const Icon(Icons.add),
             ),
     );
   }
@@ -1130,6 +1947,9 @@ class _MainScreenState extends State<MainScreen> {
               AnimatedKpiCard(
                 title: 'Disponible',
                 amount: summary['liquidBalance'],
+                displayAmount: _formatCurrencyTotals(
+                  summary['liquidBalancesByCurrency'],
+                ),
                 color: AppColors.pastelSage,
                 icon: Icons.wallet_outlined,
                 index: 0,
@@ -1137,6 +1957,9 @@ class _MainScreenState extends State<MainScreen> {
               AnimatedKpiCard(
                 title: 'Deuda Tarjetas',
                 amount: summary['creditCardDebt'],
+                displayAmount: _formatCurrencyTotals(
+                  summary['creditCardDebtsByCurrency'],
+                ),
                 color: AppColors.pastelHoney,
                 icon: Icons.credit_card_outlined,
                 index: 1,
@@ -1151,6 +1974,9 @@ class _MainScreenState extends State<MainScreen> {
               AnimatedKpiCard(
                 title: 'Ingresos Mes',
                 amount: summary['monthlyIncome'],
+                displayAmount: _formatCurrencyTotals(
+                  summary['monthlyIncomeByCurrency'],
+                ),
                 color: AppColors.pastelMint,
                 icon: Icons.trending_up,
                 index: 3,
@@ -1158,12 +1984,30 @@ class _MainScreenState extends State<MainScreen> {
               AnimatedKpiCard(
                 title: 'Gastos Mes',
                 amount: summary['monthlyExpense'],
+                displayAmount: _formatCurrencyTotals(
+                  summary['monthlyExpenseByCurrency'],
+                ),
                 color: AppColors.pastelCoral,
                 icon: Icons.trending_down,
                 index: 4,
               ),
             ],
           ),
+        ),
+        const SizedBox(height: 20),
+        FinancialChartsSection(
+          accounts: accounts.cast<Map<String, dynamic>>(),
+          transactions: allTransactions
+              .where((transaction) {
+                final isHousehold =
+                    transaction['isHousehold'] == true ||
+                    transaction['isHousehold'] == 1;
+                return currentScope == 'ALL' ||
+                    (currentScope == 'HOUSEHOLD' && isHousehold) ||
+                    (currentScope == 'PERSONAL' && !isHousehold);
+              })
+              .map((transaction) => Map<String, dynamic>.from(transaction))
+              .toList(),
         ),
         const SizedBox(height: 20),
 
@@ -1197,6 +2041,20 @@ class _MainScreenState extends State<MainScreen> {
                     'Total gastos comunes: ${_format(settlement!['totalHouseholdExpense'])} (promedio orientativo: ${_format(settlement!['fairSharePerPerson'])} por persona)',
                     style: const TextStyle(fontSize: 12, color: Colors.grey),
                   ),
+                  if (((settlement!['totalHouseholdUndividedExpense'] as num?)
+                              ?.toDouble() ??
+                          0) >
+                      0)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Gastos del hogar no divididos: ${_format(settlement!['totalHouseholdUndividedExpense'])}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey,
+                        ),
+                      ),
+                    ),
                   const Divider(height: 20),
                   ...((settlement!['breakdown'] as List<dynamic>?) ?? []).map((
                     m,
@@ -1228,40 +2086,40 @@ class _MainScreenState extends State<MainScreen> {
                       ),
                     );
                   }),
-                   if (((settlement!['debts'] as List<dynamic>?) ?? [])
-                       .isNotEmpty) ...[
-                     const Divider(height: 24),
-                     const Text(
-                       'Deudas sugeridas',
-                       style: TextStyle(fontWeight: FontWeight.bold),
-                     ),
-                     const SizedBox(height: 6),
-                     ...((settlement!['debts'] as List<dynamic>?) ?? []).map((
-                       debt,
-                     ) {
-                       return ListTile(
-                         contentPadding: EdgeInsets.zero,
-                         dense: true,
-                         leading: const Icon(
-                           Icons.arrow_forward_rounded,
-                           color: AppColors.pastelLavender,
-                         ),
-                         title: Text(
-                           '${debt['fromName']} → ${debt['toName']}',
-                           style: const TextStyle(fontWeight: FontWeight.w600),
-                         ),
-                         subtitle: Text(
-                           'Debe ${_format(debt['amount'] as num)}',
-                         ),
-                         trailing: TextButton(
-                           onPressed: () => _showSettleDebtDialog(
-                             debt as Map<String, dynamic>,
-                           ),
-                           child: const Text('Registrar pago'),
-                         ),
-                       );
-                     }),
-                   ],
+                  if (((settlement!['debts'] as List<dynamic>?) ?? [])
+                      .isNotEmpty) ...[
+                    const Divider(height: 24),
+                    const Text(
+                      'Deudas sugeridas',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 6),
+                    ...((settlement!['debts'] as List<dynamic>?) ?? []).map((
+                      debt,
+                    ) {
+                      return ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        leading: const Icon(
+                          Icons.arrow_forward_rounded,
+                          color: AppColors.pastelLavender,
+                        ),
+                        title: Text(
+                          '${debt['fromName']} → ${debt['toName']}',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          'Debe ${_format(debt['amount'] as num)}',
+                        ),
+                        trailing: TextButton(
+                          onPressed: () => _showSettleDebtDialog(
+                            debt as Map<String, dynamic>,
+                          ),
+                          child: const Text('Registrar pago'),
+                        ),
+                      );
+                    }),
+                  ],
                 ],
               ),
             ),
@@ -1312,11 +2170,19 @@ class _MainScreenState extends State<MainScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text('Movimientos recientes', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            const Text(
+              'Movimientos recientes',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+            ),
             if (transactions.length > 8)
               TextButton(
-                onPressed: () => setState(() => showAllDashboardTransactions = !showAllDashboardTransactions),
-                child: Text(showAllDashboardTransactions ? 'Ver menos' : 'Ver todos'),
+                onPressed: () => setState(
+                  () => showAllDashboardTransactions =
+                      !showAllDashboardTransactions,
+                ),
+                child: Text(
+                  showAllDashboardTransactions ? 'Ver menos' : 'Ver todos',
+                ),
               ),
             DropdownButton<String>(
               value: currentScope,
@@ -1354,13 +2220,25 @@ class _MainScreenState extends State<MainScreen> {
         else ...[
           ...List.generate(
             dashboardTransactions.length,
-            (idx) => AnimatedTransactionTile(
-              transaction: dashboardTransactions[idx],
-              index: idx,
-              onTap: () => _showTransactionDetail(
-                dashboardTransactions[idx] as Map<String, dynamic>,
-              ),
-            ),
+            (idx) {
+              final transaction =
+                  dashboardTransactions[idx] as Map<String, dynamic>;
+              final account = accounts
+                  .cast<Map<String, dynamic>?>()
+                  .firstWhere(
+                    (item) => item?['id'] == transaction['accountId'],
+                    orElse: () => null,
+                  );
+              return AnimatedTransactionTile(
+                transaction: transaction,
+                accountCurrency:
+                    account?['currency'] as String? ??
+                    transaction['currency'] as String? ??
+                    'PEN',
+                index: idx,
+                onTap: () => _showTransactionDetail(transaction),
+              );
+            },
           ),
         ],
       ],
@@ -1404,7 +2282,7 @@ class _MainScreenState extends State<MainScreen> {
       padding: EdgeInsets.symmetric(horizontal: isWide ? 28 : 16, vertical: 16),
       children: [
         const Text(
-          'Mis Tarjetas y Cuentas',
+          'Mis cuentas y tarjetas',
           style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
         ),
         const SizedBox(height: 16),
@@ -1425,7 +2303,7 @@ class _MainScreenState extends State<MainScreen> {
               crossAxisCount: crossCount,
               crossAxisSpacing: 16,
               mainAxisSpacing: 16,
-              mainAxisExtent: 215,
+              mainAxisExtent: 230,
             ),
             itemCount: accountsList.length,
             itemBuilder: (ctx, idx) => AnimatedBankCard(
@@ -1487,11 +2365,15 @@ class _MainScreenState extends State<MainScreen> {
             (a) => Card(
               margin: const EdgeInsets.only(bottom: 12),
               child: ListTile(
-                onTap: () => _showEntityAttachments('ASSET', a['id'] as int, 'Archivos de ${a['name']}'),
+                onTap: () => _showEntityAttachments(
+                  'ASSET',
+                  a['id'] as int,
+                  'Archivos de ${a['name']}',
+                ),
                 leading: CircleAvatar(
                   backgroundColor: AppColors.pastelSky.withOpacity(0.2),
-                  child: const Icon(
-                    Icons.chair_outlined,
+                  child: Icon(
+                    _assetIcon(Map<String, dynamic>.from(a as Map)),
                     color: AppColors.pastelSky,
                   ),
                 ),
@@ -1525,7 +2407,7 @@ class _MainScreenState extends State<MainScreen> {
                   ],
                 ),
                 subtitle: Text(
-                  '${a['category']} • Ubicación: ${a['roomLocation']}',
+                  '${_assetCategories(Map<String, dynamic>.from(a as Map)).where((category) => category != a['customCategory']).join(', ')}${(a['customCategory'] as String?)?.isNotEmpty == true ? ' • ${a['customCategory']}' : ''} • Ubicación: ${a['roomLocation'] ?? 'Sin especificar'}',
                 ),
                 trailing: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
@@ -1556,6 +2438,34 @@ class _MainScreenState extends State<MainScreen> {
     );
   }
 
+  List<String> _assetCategories(Map<String, dynamic> asset) {
+    final raw = asset['categoriesJson'] as String?;
+    if (raw != null) {
+      final decoded = jsonDecode(raw);
+      if (decoded is List && decoded.isNotEmpty) return decoded.cast<String>();
+    }
+    return [asset['category'] as String? ?? 'Otros bienes'];
+  }
+
+  IconData _assetIcon(Map<String, dynamic> asset) {
+    final room = (asset['roomLocation'] as String? ?? '').toLowerCase();
+    if (room.contains('dormitorio') || room.contains('habitación')) {
+      return Icons.bed_outlined;
+    }
+    if (room.contains('cocina')) return Icons.kitchen_outlined;
+    if (room.contains('baño')) return Icons.bathtub_outlined;
+    if (room.contains('sala')) return Icons.weekend_outlined;
+
+    final categories =
+        '${_assetCategories(asset).join(' ')} ${asset['customCategory'] ?? ''}'
+            .toLowerCase();
+    if (categories.contains('electrodoméstico')) return Icons.kitchen_outlined;
+    if (categories.contains('tecnología')) return Icons.devices_outlined;
+    if (categories.contains('vehículo')) return Icons.directions_car_outlined;
+    if (categories.contains('mueble')) return Icons.chair_outlined;
+    return Icons.home_work_outlined;
+  }
+
   // =========================================================================
   // TAB 4: PAGOS FIJOS & METAS DE AHORRO
   // =========================================================================
@@ -1574,11 +2484,107 @@ class _MainScreenState extends State<MainScreen> {
     final planId = plan['installmentPlanId'] as String;
     final total = (plan['installmentTotal'] as num).toInt();
     final all = await LocalDbService.getLocalTransactions();
-    final paid = (plan['installmentPaid'] as num? ?? 0).toInt() + all.where((tx) => tx['installmentPlanId'] == planId && tx['type'] == 'INCOME' && !(tx['description']?.toString().startsWith('Abono histórico') ?? false)).length;
+    if (!mounted) return;
+    final paid =
+        (plan['installmentPaid'] as num? ?? 0).toInt() +
+        all
+            .where(
+              (tx) =>
+                  tx['installmentPlanId'] == planId &&
+                  tx['type'] == 'INCOME' &&
+                  !(tx['description']?.toString().startsWith(
+                        'Abono histórico',
+                      ) ??
+                      false),
+            )
+            .length;
     if (paid >= total) return;
-    final account = accounts.cast<Map<String, dynamic>>().firstWhere((a) => a['id'] == plan['accountId']);
-    final member = (localHouseholdProfile!['members'] as List<Map<String, dynamic>>).firstWhere((m) => m['id'] == (localHouseholdProfile!['activeMemberId'] ?? localHouseholdProfile!['ownerId']));
-    final amount = (plan['installmentAmount'] as num).toDouble();
+    final account = accounts.cast<Map<String, dynamic>>().firstWhere(
+      (a) => a['id'] == plan['accountId'],
+    );
+    final member =
+        (localHouseholdProfile!['members'] as List<Map<String, dynamic>>)
+            .firstWhere(
+              (m) =>
+                  m['id'] ==
+                  (localHouseholdProfile!['activeMemberId'] ??
+                      localHouseholdProfile!['ownerId']),
+            );
+    final accountCurrency = account['currency'] as String? ?? 'PEN';
+    final installmentCurrency =
+        plan['installmentCurrency'] as String? ?? accountCurrency;
+    final hasOriginalInstallmentAmount =
+        plan['installmentOriginalAmount'] is num;
+    final amount = hasOriginalInstallmentAmount
+        ? (plan['installmentOriginalAmount'] as num).toDouble()
+        : (plan['installmentAmount'] as num).toDouble();
+    if (!ExchangeRateService.accountSupportsCurrency(
+      accountCurrency: accountCurrency,
+      transactionCurrency: installmentCurrency,
+      multiCurrency:
+          account['multiCurrency'] == 1 || account['multiCurrency'] == true,
+    )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'La cuenta ya no admite movimientos en $installmentCurrency.',
+          ),
+        ),
+      );
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Confirmar abono'),
+        content: Text(
+          'Se registrará el abono de la cuota ${paid + 1}/$total por '
+          '${_format(amount, installmentCurrency)} en ${account['name']}.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Registrar abono'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final paymentDate = DateTime.now();
+    final paymentDateString = paymentDate.toIso8601String().split('T')[0];
+    var accountAmount = amount;
+    double? exchangeRate;
+    var exchangeRateSource = 'SAME_CURRENCY';
+    ExchangeRateQuote? exchangeRateQuote;
+    if (accountCurrency.toUpperCase() != installmentCurrency.toUpperCase()) {
+      try {
+        exchangeRateQuote = await ExchangeRateService.getUsdToPenQuote(
+          date: paymentDate,
+        );
+        accountAmount = ExchangeRateService.convert(
+          amount: amount,
+          from: installmentCurrency,
+          to: accountCurrency,
+          usdToPen: exchangeRateQuote.usdToPen,
+        );
+        exchangeRate = accountAmount / amount;
+        exchangeRateSource = 'DAILY';
+      } catch (error) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('No se pudo obtener el cambio del día: $error'),
+          ),
+        );
+        return;
+      }
+    }
+    if (!mounted) return;
     await LocalDbService.insertLocalTransaction(
       accountId: plan['accountId'] as int,
       categoryId: null,
@@ -1586,22 +2592,49 @@ class _MainScreenState extends State<MainScreen> {
       categoryName: 'Abono de tarjeta',
       amount: amount,
       type: 'INCOME',
-      date: DateTime.now().toIso8601String().split('T')[0],
-      description: 'Abono cuota ${paid + 1}/$total • ${plan['description'] ?? 'Compra en cuotas'}',
+      date: paymentDateString,
+      description:
+          'Abono cuota ${paid + 1}/$total • ${plan['description'] ?? 'Compra en cuotas'}',
       isHouseholdExpense: false,
       householdId: localHouseholdProfile!['id'] as String,
       memberId: member['id'] as String,
       paidBy: member['name'] as String,
-      currency: account['currency'] as String? ?? 'PEN',
+      currency: installmentCurrency,
+      accountAmount: accountAmount,
+      exchangeRate: exchangeRate,
+      exchangeRateSource: exchangeRateSource,
+      exchangeRateProvider: exchangeRateQuote?.provider,
+      exchangeRateDate: exchangeRateQuote?.date
+          .toIso8601String()
+          .split('T')
+          .first,
       installmentPlanId: planId,
     );
     await loadLocalData();
   }
 
   Future<void> _editInstallmentPlan(Map<String, dynamic> plan) async {
-    final totalCtrl = TextEditingController(text: '${plan['installmentTotal']}');
-    final paidCtrl = TextEditingController(text: '${plan['installmentPaid'] ?? 0}');
-    final amountCtrl = TextEditingController(text: (plan['installmentAmount'] as num).toStringAsFixed(2));
+    final account = accounts.cast<Map<String, dynamic>>().firstWhere(
+      (item) => item['id'] == plan['accountId'],
+    );
+    final accountCurrency = account['currency'] as String? ?? 'PEN';
+    final hasOriginalInstallmentAmount =
+        plan['installmentOriginalAmount'] is num;
+    final installmentCurrency =
+        plan['installmentCurrency'] as String? ?? accountCurrency;
+    final totalCtrl = TextEditingController(
+      text: '${plan['installmentTotal']}',
+    );
+    final paidCtrl = TextEditingController(
+      text: '${plan['installmentPaid'] ?? 0}',
+    );
+    final amountCtrl = TextEditingController(
+      text:
+          (hasOriginalInstallmentAmount
+                  ? plan['installmentOriginalAmount'] as num
+                  : plan['installmentAmount'] as num)
+              .toStringAsFixed(2),
+    );
     final saved = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -1609,82 +2642,343 @@ class _MainScreenState extends State<MainScreen> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(controller: totalCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Cuotas totales')),
-            TextField(controller: paidCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Cuotas pagadas')),
-            TextField(controller: amountCtrl, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Monto de cada cuota')),
+            TextField(
+              controller: totalCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'Cuotas totales'),
+            ),
+            TextField(
+              controller: paidCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'Cuotas pagadas'),
+            ),
+            TextField(
+              controller: amountCtrl,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: InputDecoration(
+                labelText: 'Monto de cada cuota ($installmentCurrency)',
+              ),
+            ),
           ],
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancelar')),
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Guardar')),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Guardar'),
+          ),
         ],
       ),
     );
     if (saved != true) return;
     final total = int.tryParse(totalCtrl.text) ?? 0;
     final paid = int.tryParse(paidCtrl.text) ?? 0;
-    final amount = double.tryParse(amountCtrl.text) ?? 0;
+    final amount = double.tryParse(amountCtrl.text.replaceAll(',', '.')) ?? 0;
     if (total < 2 || paid < 0 || paid > total || amount <= 0) return;
-    await LocalDbService.updateLocalInstallmentPlan(planId: plan['installmentPlanId'] as String, total: total, paid: paid, amount: amount);
+    final conversionFactor = hasOriginalInstallmentAmount
+        ? ((plan['exchangeRate'] as num?)?.toDouble() ?? 1)
+        : 1;
+    await LocalDbService.updateLocalInstallmentPlan(
+      planId: plan['installmentPlanId'] as String,
+      total: total,
+      paid: paid,
+      accountAmount: amount * conversionFactor,
+      originalAmount: amount,
+      currency: installmentCurrency,
+    );
     await loadLocalData();
   }
 
-  double _creditCardDebtFor(int accountId) {
-    return allTransactions
-        .where((tx) => tx['accountId'] == accountId)
-        .fold<double>(0, (total, tx) {
-          final amount = (tx['amount'] as num).toDouble();
-          return total + (tx['type'] == 'EXPENSE' ? amount : -amount);
-        })
-        .clamp(0, double.infinity)
-        .toDouble();
+  Map<String, double> _creditCardDebtByCurrency(int accountId) {
+    final balances = <String, double>{};
+    for (final transaction in allTransactions.where(
+      (tx) => tx['accountId'] == accountId,
+    )) {
+      final currency = transaction['currency'] as String? ?? 'PEN';
+      final amount = (transaction['amount'] as num).toDouble();
+      final signedAmount = transaction['type'] == 'EXPENSE' ? amount : -amount;
+      balances.update(
+        currency,
+        (balance) => balance + signedAmount,
+        ifAbsent: () => signedAmount,
+      );
+    }
+    return balances.map(
+      (currency, balance) =>
+          MapEntry(currency, balance.clamp(0, double.infinity).toDouble()),
+    );
   }
 
-  double _estimatedMonthlyCardPayment(int accountId, DateTime cutoff) {
-    final month = '${cutoff.year.toString().padLeft(4, '0')}-${cutoff.month.toString().padLeft(2, '0')}';
-    final cardTransactions = allTransactions.where((tx) => tx['accountId'] == accountId);
+  double _estimatedMonthlyCardPayment(
+    int accountId,
+    DateTime cutoff,
+    String currency,
+  ) {
+    final periodStart = CardPaymentSchedule.periodStart(cutoff);
+    final cutoffDate = cutoff.toIso8601String().split('T')[0];
+    final cardTransactions = allTransactions.where(
+      (tx) => tx['accountId'] == accountId,
+    );
+    final account = accounts.cast<Map<String, dynamic>?>().firstWhere(
+      (item) => item?['id'] == accountId,
+      orElse: () => null,
+    );
     var total = 0.0;
     for (final tx in cardTransactions) {
-      if (tx['type'] != 'EXPENSE' || (tx['date'] as String).compareTo(cutoff.toIso8601String().split('T')[0]) > 0) continue;
+      if (tx['type'] != 'EXPENSE' ||
+          (tx['date'] as String).compareTo(cutoffDate) > 0) {
+        continue;
+      }
       final planId = tx['installmentPlanId'] as String?;
       if (planId != null && tx['installmentAmount'] != null) {
         final plan = tx;
-        final paid = (plan['installmentPaid'] as num? ?? 0).toInt() + allTransactions.where((payment) => payment['installmentPlanId'] == planId && payment['type'] == 'INCOME' && !(payment['description']?.toString().startsWith('Abono histórico') ?? false)).length;
+        final planCurrency =
+            plan['installmentCurrency'] as String? ??
+            account?['currency'] as String? ??
+            'PEN';
+        final paid =
+            (plan['installmentPaid'] as num? ?? 0).toInt() +
+            allTransactions
+                .where(
+                  (payment) =>
+                      payment['installmentPlanId'] == planId &&
+                      payment['type'] == 'INCOME' &&
+                      !(payment['description']?.toString().startsWith(
+                            'Abono histórico',
+                          ) ??
+                          false),
+                )
+                .length;
         final installments = (plan['installmentTotal'] as num? ?? 0).toInt();
-        if (paid < installments) total += (plan['installmentAmount'] as num).toDouble();
-      } else if ((tx['date'] as String).startsWith(month)) {
-        total += (tx['amount'] as num).toDouble();
+        if (paid < installments && planCurrency == currency) {
+          total +=
+              ((plan['installmentOriginalAmount'] as num?) ??
+                      (plan['installmentAmount'] as num))
+                  .toDouble();
+        }
+      } else {
+        final transactionDate = DateTime.tryParse(tx['date'] as String? ?? '');
+        if (transactionDate != null &&
+            !transactionDate.isBefore(periodStart) &&
+            !transactionDate.isAfter(cutoff) &&
+            (tx['currency'] as String? ?? 'PEN') == currency) {
+          total += (tx['amount'] as num).toDouble();
+        }
       }
     }
-    return total.clamp(0, _creditCardDebtFor(accountId)).toDouble();
+    return total
+        .clamp(0, _creditCardDebtByCurrency(accountId)[currency] ?? 0)
+        .toDouble();
   }
 
   DateTime _defaultStatementDate(Map<String, dynamic> account, DateTime now) {
     final day = (account['statementDay'] as num?)?.toInt();
     if (day == null || day < 1) return now;
-    final safeDay = day.clamp(1, DateTime(now.year, now.month + 1, 0).day).toInt();
+    final safeDay = day
+        .clamp(1, DateTime(now.year, now.month + 1, 0).day)
+        .toInt();
     var result = DateTime(now.year, now.month, safeDay);
     if (result.isAfter(now)) {
       final previousMonth = DateTime(now.year, now.month - 1, 1);
       result = DateTime(
         previousMonth.year,
         previousMonth.month,
-        day.clamp(1, DateTime(previousMonth.year, previousMonth.month + 1, 0).day).toInt(),
+        day
+            .clamp(
+              1,
+              DateTime(previousMonth.year, previousMonth.month + 1, 0).day,
+            )
+            .toInt(),
       );
     }
     return result;
   }
 
+  DateTime _cardPaymentDueDate(
+    Map<String, dynamic> account,
+    DateTime cutoff,
+    Map<int, Map<String, dynamic>> schedules,
+  ) {
+    final schedule =
+        schedules[account['id'] as int]?[CardPaymentSchedule.billingMonth(
+          cutoff,
+        )];
+    if (schedule != null) {
+      final savedPayment = DateTime.tryParse(
+        schedule['paymentDueDate'] as String? ?? '',
+      );
+      if (savedPayment != null) return savedPayment;
+    }
+    final day = (account['paymentDueDay'] as num?)?.toInt();
+    if (day == null || day < 1) return cutoff;
+    return CardPaymentSchedule.paymentDate(
+      statement: cutoff,
+      paymentDueDay: day,
+    );
+  }
+
+  DateTime _cardStatementDate(
+    Map<String, dynamic> account,
+    DateTime fallback,
+    Map<int, Map<String, dynamic>> schedules,
+  ) {
+    final accountId = account['id'] as int;
+    final monthKey = CardPaymentSchedule.billingMonth(fallback);
+    final schedule = schedules[accountId]?[monthKey];
+    if (schedule != null) {
+      final savedStatement = DateTime.tryParse(
+        schedule['statementDate'] as String? ?? '',
+      );
+      if (savedStatement != null) return savedStatement;
+    }
+    return fallback;
+  }
+
+  double? _cardMinimumPaymentAmount(
+    Map<String, dynamic> account,
+    DateTime cutoff,
+    Map<int, Map<String, dynamic>> schedules,
+  ) {
+    final schedule =
+        schedules[account['id'] as int]?[CardPaymentSchedule.billingMonth(
+          cutoff,
+        )];
+    final amount = schedule?['minimumPaymentAmount'] as num?;
+    if (amount == null || amount < 0) return null;
+    return amount.toDouble();
+  }
+
+  Future<void> _editCardPaymentSchedule(
+    Map<String, dynamic> account,
+    DateTime cutoff,
+    DateTime paymentDue,
+    Map<int, Map<String, dynamic>> schedulesByAccount,
+    StateSetter setModalState,
+    void Function(DateTime statement, DateTime payment) onSaved,
+  ) async {
+    var selectedCutoff = cutoff;
+    var selectedPaymentDue = paymentDue;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Fechas reales del ciclo'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.event_repeat_outlined),
+                title: const Text('Fecha de corte'),
+                subtitle: Text(DateFormat('dd/MM/yyyy').format(selectedCutoff)),
+                onTap: () async {
+                  final picked = await showDatePicker(
+                    context: dialogContext,
+                    firstDate: DateTime(2020),
+                    lastDate: DateTime(2100),
+                    initialDate: selectedCutoff,
+                  );
+                  if (picked != null) {
+                    setDialogState(() => selectedCutoff = picked);
+                  }
+                },
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.payments_outlined),
+                title: const Text('Fecha de pago'),
+                subtitle: Text(
+                  DateFormat('dd/MM/yyyy').format(selectedPaymentDue),
+                ),
+                onTap: () async {
+                  final picked = await showDatePicker(
+                    context: dialogContext,
+                    firstDate: DateTime(2020),
+                    lastDate: DateTime(2100),
+                    initialDate: selectedPaymentDue,
+                  );
+                  if (picked != null) {
+                    setDialogState(() => selectedPaymentDue = picked);
+                  }
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Guardar'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved != true) return;
+
+    final accountId = account['id'] as int;
+    final month = CardPaymentSchedule.billingMonth(selectedCutoff);
+    await LocalDbService.upsertCardPaymentSchedule(
+      accountId: accountId,
+      billingMonth: month,
+      statementDate: selectedCutoff,
+      paymentDueDate: selectedPaymentDue,
+    );
+    schedulesByAccount[accountId] ??= <String, dynamic>{};
+    schedulesByAccount[accountId]![month] = {
+      'accountId': accountId,
+      'billingMonth': month,
+      'statementDate':
+          '${selectedCutoff.year.toString().padLeft(4, '0')}-'
+          '${selectedCutoff.month.toString().padLeft(2, '0')}-'
+          '${selectedCutoff.day.toString().padLeft(2, '0')}',
+      'paymentDueDate':
+          '${selectedPaymentDue.year.toString().padLeft(4, '0')}-'
+          '${selectedPaymentDue.month.toString().padLeft(2, '0')}-'
+          '${selectedPaymentDue.day.toString().padLeft(2, '0')}',
+    };
+    onSaved(selectedCutoff, selectedPaymentDue);
+    setModalState(() {});
+  }
+
   Future<void> _showCardPaymentSimulator() async {
     final creditCards = accounts
-        .where((account) => (account['type'] as String? ?? '').toLowerCase().contains('crédito'))
+        .where(
+          (account) => (account['type'] as String? ?? '')
+              .toLowerCase()
+              .contains('crédito'),
+        )
         .cast<Map<String, dynamic>>()
         .toList();
     if (creditCards.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Crea una tarjeta de crédito antes de registrar un abono.')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Crea una tarjeta de crédito antes de registrar un abono.',
+          ),
+        ),
+      );
       return;
     }
+    final schedulesByAccount = <int, Map<String, dynamic>>{};
+    for (final card in creditCards) {
+      final accountId = card['id'] as int;
+      final rows = await LocalDbService.getCardPaymentSchedules(accountId);
+      schedulesByAccount[accountId] = {
+        for (final row in rows) row['billingMonth'] as String: row,
+      };
+    }
     var selectedAccountId = creditCards.first['id'] as int;
+    var selectedPaymentCurrency =
+        creditCards.first['currency'] as String? ?? 'PEN';
     var paymentMode = 'MONTHLY';
     var cutoffDate = _defaultStatementDate(creditCards.first, DateTime.now());
     final amountCtrl = TextEditingController();
@@ -1694,81 +2988,240 @@ class _MainScreenState extends State<MainScreen> {
       backgroundColor: Colors.transparent,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setM) {
-          final debt = _creditCardDebtFor(selectedAccountId);
-          final monthly = _estimatedMonthlyCardPayment(selectedAccountId, cutoffDate);
-          final selectedAccount = creditCards.firstWhere((account) => account['id'] == selectedAccountId);
+          final selectedAccount = creditCards.firstWhere(
+            (account) => account['id'] == selectedAccountId,
+          );
+          final accountCurrency =
+              selectedAccount['currency'] as String? ?? 'PEN';
+          final multiCurrency =
+              selectedAccount['multiCurrency'] == 1 ||
+              selectedAccount['multiCurrency'] == true;
+          final debtBalances = _creditCardDebtByCurrency(selectedAccountId);
+          final debt = debtBalances[selectedPaymentCurrency] ?? 0;
+          cutoffDate = _cardStatementDate(
+            selectedAccount,
+            cutoffDate,
+            schedulesByAccount,
+          );
+          final paymentDueDate = _cardPaymentDueDate(
+            selectedAccount,
+            cutoffDate,
+            schedulesByAccount,
+          );
+          final periodStart = CardPaymentSchedule.periodStart(cutoffDate);
+          final monthly = _estimatedMonthlyCardPayment(
+            selectedAccountId,
+            cutoffDate,
+            selectedPaymentCurrency,
+          );
+          final informedMinimum = _cardMinimumPaymentAmount(
+            selectedAccount,
+            cutoffDate,
+            schedulesByAccount,
+          );
+          final minimumPercentage =
+              (selectedAccount['minimumPaymentPercentage'] as num?)
+                  ?.toDouble() ??
+              0;
+          final estimatedMinimum = CardPaymentSchedule.estimateMinimumPayment(
+            debt: debt,
+            percentage: minimumPercentage,
+          );
+          final minimumPayment = informedMinimum ?? estimatedMinimum;
+          final minimumIsInformed = informedMinimum != null;
           final suggested = paymentMode == 'TOTAL'
               ? debt
               : paymentMode == 'MONTHLY'
-                  ? monthly
-                  : double.tryParse(amountCtrl.text) ?? 0;
+              ? monthly
+              : paymentMode == 'MINIMUM'
+              ? minimumPayment
+              : double.tryParse(amountCtrl.text) ?? 0;
           final after = (debt - suggested).clamp(0, double.infinity).toDouble();
           final isValid = suggested > 0 && suggested <= debt + 0.01;
           return SafeArea(
             child: Padding(
-              padding: EdgeInsets.only(left: 20, right: 20, top: 18, bottom: MediaQuery.of(ctx).viewInsets.bottom + 20),
+              padding: EdgeInsets.only(
+                left: 20,
+                right: 20,
+                top: 18,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
               child: Material(
                 color: Theme.of(ctx).cardColor,
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(24),
+                ),
                 child: SingleChildScrollView(
                   child: Padding(
                     padding: const EdgeInsets.all(20),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('Simular pago de tarjeta', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                        const Text(
+                          'Simular pago de tarjeta',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
                         const SizedBox(height: 6),
-                        const Text('El simulador no guarda nada hasta que confirmes el abono.', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                        const Text(
+                          'El simulador no guarda nada hasta que confirmes el abono.',
+                          style: TextStyle(fontSize: 12, color: Colors.grey),
+                        ),
                         const SizedBox(height: 16),
                         DropdownButtonFormField<int>(
-                          value: selectedAccountId,
-                          decoration: const InputDecoration(labelText: 'Tarjeta', prefixIcon: Icon(Icons.credit_card_outlined)),
-                          items: creditCards.map((account) => DropdownMenuItem<int>(value: account['id'] as int, child: Text(account['name'] as String))).toList(),
+                          initialValue: selectedAccountId,
+                          decoration: const InputDecoration(
+                            labelText: 'Tarjeta',
+                            prefixIcon: Icon(Icons.credit_card_outlined),
+                          ),
+                          items: creditCards
+                              .map(
+                                (account) => DropdownMenuItem<int>(
+                                  value: account['id'] as int,
+                                  child: Text(account['name'] as String),
+                                ),
+                              )
+                              .toList(),
                           onChanged: (value) => setM(() {
                             selectedAccountId = value!;
                             amountCtrl.clear();
+                            final account = creditCards.firstWhere(
+                              (item) => item['id'] == value,
+                            );
+                            selectedPaymentCurrency =
+                                account['currency'] as String? ?? 'PEN';
                             cutoffDate = _defaultStatementDate(
-                              creditCards.firstWhere((account) => account['id'] == value),
+                              account,
                               DateTime.now(),
                             );
                           }),
                         ),
+                        if (multiCurrency) ...[
+                          const SizedBox(height: 8),
+                          DropdownButtonFormField<String>(
+                            initialValue: selectedPaymentCurrency,
+                            decoration: const InputDecoration(
+                              labelText: 'Moneda del abono',
+                              prefixIcon: Icon(Icons.currency_exchange),
+                            ),
+                            items: [
+                              DropdownMenuItem(
+                                value: accountCurrency,
+                                child: Text(accountCurrency),
+                              ),
+                              if (ExchangeRateService.accountSupportsCurrency(
+                                    accountCurrency: accountCurrency,
+                                    transactionCurrency: 'USD',
+                                    multiCurrency: true,
+                                  ) &&
+                                  accountCurrency != 'USD')
+                                const DropdownMenuItem(
+                                  value: 'USD',
+                                  child: Text('USD'),
+                                ),
+                              if (ExchangeRateService.accountSupportsCurrency(
+                                    accountCurrency: accountCurrency,
+                                    transactionCurrency: 'PEN',
+                                    multiCurrency: true,
+                                  ) &&
+                                  accountCurrency != 'PEN')
+                                const DropdownMenuItem(
+                                  value: 'PEN',
+                                  child: Text('PEN'),
+                                ),
+                            ],
+                            onChanged: (value) => setM(() {
+                              selectedPaymentCurrency =
+                                  value ?? accountCurrency;
+                              amountCtrl.clear();
+                            }),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            selectedPaymentCurrency == accountCurrency
+                                ? 'El abono se registrará en la moneda base de la tarjeta.'
+                                : 'El equivalente en $accountCurrency se calculará con el cambio del día del abono.',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Colors.grey,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 14),
                         SegmentedButton<String>(
                           segments: const [
-                            ButtonSegment(value: 'MONTHLY', label: Text('Pago del mes')),
-                            ButtonSegment(value: 'TOTAL', label: Text('Pago total')),
-                            ButtonSegment(value: 'ADVANCE', label: Text('Adelanto')),
+                            ButtonSegment(
+                              value: 'MONTHLY',
+                              label: Text('Pago del mes'),
+                            ),
+                            ButtonSegment(
+                              value: 'TOTAL',
+                              label: Text('Pago total'),
+                            ),
+                            ButtonSegment(
+                              value: 'MINIMUM',
+                              label: Text('Pago mínimo'),
+                            ),
+                            ButtonSegment(
+                              value: 'ADVANCE',
+                              label: Text('Adelanto'),
+                            ),
                           ],
                           selected: {paymentMode},
                           onSelectionChanged: (selection) => setM(() {
                             paymentMode = selection.first;
-                            if (paymentMode == 'TOTAL') amountCtrl.text = debt.toStringAsFixed(2);
-                            if (paymentMode == 'MONTHLY') amountCtrl.clear();
+                            if (paymentMode == 'TOTAL') {
+                              amountCtrl.text = debt.toStringAsFixed(2);
+                            }
+                            if (paymentMode == 'MONTHLY') {
+                              amountCtrl.clear();
+                            }
+                            if (paymentMode == 'MINIMUM') {
+                              amountCtrl.clear();
+                            }
                           }),
                         ),
                         const SizedBox(height: 12),
                         ListTile(
                           contentPadding: EdgeInsets.zero,
                           leading: const Icon(Icons.event_outlined),
-                          title: const Text('Compras consideradas hasta'),
+                          title: const Text('Periodo de facturación'),
                           subtitle: Text(
+                            'Compras desde ${DateFormat('dd/MM/yyyy').format(periodStart)} '
+                            'hasta ${DateFormat('dd/MM/yyyy').format(cutoffDate)}\n'
                             'Corte: ${DateFormat('dd/MM/yyyy').format(cutoffDate)}'
-                            '${selectedAccount['paymentDueDay'] != null ? ' • Pago límite: día ${selectedAccount['paymentDueDay']}' : ''}',
+                            ' • Pago límite: ${DateFormat('dd/MM/yyyy').format(paymentDueDate)}',
                           ),
-                          trailing: const Icon(Icons.chevron_right),
-                          onTap: () async {
-                            final picked = await showDatePicker(context: ctx, firstDate: DateTime(2020), lastDate: DateTime(2100), initialDate: cutoffDate);
-                            if (picked != null) setM(() => cutoffDate = picked);
-                          },
+                          trailing: const Icon(Icons.edit_calendar_outlined),
+                          onTap: () => _editCardPaymentSchedule(
+                            selectedAccount,
+                            cutoffDate,
+                            paymentDueDate,
+                            schedulesByAccount,
+                            setM,
+                            (statement, payment) {
+                              cutoffDate = statement;
+                            },
+                          ),
                         ),
                         if (paymentMode == 'ADVANCE') ...[
                           TextField(
                             controller: amountCtrl,
                             autofocus: true,
-                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
                             onChanged: (_) => setM(() {}),
-                            decoration: const InputDecoration(labelText: 'Monto del adelanto', prefixText: 'S/ '),
+                            decoration: InputDecoration(
+                              labelText: 'Monto del adelanto',
+                              prefixText: selectedPaymentCurrency == 'USD'
+                                  ? 'US\$ '
+                                  : selectedPaymentCurrency == 'PEN'
+                                  ? 'S/ '
+                                  : '$selectedPaymentCurrency ',
+                            ),
                           ),
                           const SizedBox(height: 8),
                         ],
@@ -1778,11 +3231,47 @@ class _MainScreenState extends State<MainScreen> {
                             padding: const EdgeInsets.all(14),
                             child: Column(
                               children: [
-                                _paymentSimulationRow('Deuda actual', debt),
-                                _paymentSimulationRow(paymentMode == 'MONTHLY' ? 'Pago del mes estimado' : 'Abono a registrar', suggested),
+                                if (paymentMode == 'MINIMUM') ...[
+                                  Text(
+                                    minimumIsInformed
+                                        ? 'Pago mínimo informado por el estado de cuenta'
+                                        : 'Pago mínimo estimado con $minimumPercentage%',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: Colors.grey,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                ],
+                                for (final entry in debtBalances.entries)
+                                  if (entry.value > 0)
+                                    _paymentSimulationRow(
+                                      'Deuda en ${entry.key}',
+                                      entry.value,
+                                      currency: entry.key,
+                                    ),
+                                _paymentSimulationRow(
+                                  paymentMode == 'MONTHLY'
+                                      ? 'Pago del mes estimado ($selectedPaymentCurrency)'
+                                      : 'Abono a registrar ($selectedPaymentCurrency)',
+                                  suggested,
+                                  currency: selectedPaymentCurrency,
+                                ),
                                 const Divider(),
-                                _paymentSimulationRow('Deuda después del pago', after, emphasize: true),
-                                if (paymentMode == 'MONTHLY') const Text('Incluye una cuota de cada compra financiada pendiente y gastos no financiados del mes seleccionado.', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                                _paymentSimulationRow(
+                                  'Deuda $selectedPaymentCurrency después del pago',
+                                  after,
+                                  currency: selectedPaymentCurrency,
+                                  emphasize: true,
+                                ),
+                                if (paymentMode == 'MONTHLY')
+                                  const Text(
+                                    'Incluye una cuota de cada compra financiada pendiente y gastos no financiados del mes seleccionado.',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: Colors.grey,
+                                    ),
+                                  ),
                               ],
                             ),
                           ),
@@ -1794,9 +3283,54 @@ class _MainScreenState extends State<MainScreen> {
                             onPressed: isValid
                                 ? () async {
                                     final profile = localHouseholdProfile!;
-                                    final memberId = profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
-                                    final member = (profile['members'] as List<Map<String, dynamic>>).firstWhere((m) => m['id'] == memberId);
-                                    final account = creditCards.firstWhere((a) => a['id'] == selectedAccountId);
+                                    final memberId =
+                                        profile['activeMemberId'] as String? ??
+                                        profile['ownerId'] as String;
+                                    final member =
+                                        (profile['members']
+                                                as List<Map<String, dynamic>>)
+                                            .firstWhere(
+                                              (m) => m['id'] == memberId,
+                                            );
+                                    final account = creditCards.firstWhere(
+                                      (a) => a['id'] == selectedAccountId,
+                                    );
+                                    final paymentDate = DateTime.now();
+                                    var accountAmount = suggested;
+                                    double? exchangeRate;
+                                    var exchangeRateSource = 'SAME_CURRENCY';
+                                    ExchangeRateQuote? exchangeRateQuote;
+                                    if (selectedPaymentCurrency !=
+                                        accountCurrency) {
+                                      try {
+                                        exchangeRateQuote =
+                                            await ExchangeRateService.getUsdToPenQuote(
+                                              date: paymentDate,
+                                            );
+                                        accountAmount =
+                                            ExchangeRateService.convert(
+                                              amount: suggested,
+                                              from: selectedPaymentCurrency,
+                                              to: accountCurrency,
+                                              usdToPen:
+                                                  exchangeRateQuote.usdToPen,
+                                            );
+                                        exchangeRate =
+                                            accountAmount / suggested;
+                                        exchangeRateSource = 'DAILY';
+                                      } catch (error) {
+                                        if (!ctx.mounted) return;
+                                        ScaffoldMessenger.of(ctx).showSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              'No se pudo obtener el cambio del día: $error',
+                                            ),
+                                          ),
+                                        );
+                                        return;
+                                      }
+                                    }
+                                    if (!ctx.mounted) return;
                                     await LocalDbService.insertLocalTransaction(
                                       accountId: selectedAccountId,
                                       categoryId: null,
@@ -1804,20 +3338,41 @@ class _MainScreenState extends State<MainScreen> {
                                       categoryName: 'Abono de tarjeta',
                                       amount: suggested,
                                       type: 'INCOME',
-                                      date: DateTime.now().toIso8601String().split('T')[0],
-                                      description: paymentMode == 'MONTHLY' ? 'Pago del mes de tarjeta' : paymentMode == 'TOTAL' ? 'Pago total de tarjeta' : 'Adelanto de tarjeta',
+                                      date: paymentDate.toIso8601String().split(
+                                        'T',
+                                      )[0],
+                                      description: paymentMode == 'MONTHLY'
+                                          ? 'Pago del mes de tarjeta'
+                                          : paymentMode == 'TOTAL'
+                                          ? 'Pago total de tarjeta'
+                                          : paymentMode == 'MINIMUM'
+                                          ? 'Pago mínimo de tarjeta'
+                                          : 'Adelanto de tarjeta',
                                       isHouseholdExpense: false,
                                       householdId: profile['id'] as String,
                                       memberId: memberId,
                                       paidBy: member['name'] as String,
-                                      currency: account['currency'] as String? ?? 'PEN',
+                                      currency: selectedPaymentCurrency,
+                                      accountAmount: accountAmount,
+                                      exchangeRate: exchangeRate,
+                                      exchangeRateSource: exchangeRateSource,
+                                      exchangeRateProvider:
+                                          exchangeRateQuote?.provider,
+                                      exchangeRateDate: exchangeRateQuote?.date
+                                          .toIso8601String()
+                                          .split('T')
+                                          .first,
                                     );
                                     if (ctx.mounted) Navigator.pop(ctx);
                                     await loadLocalData();
                                   }
                                 : null,
                             icon: const Icon(Icons.payments_outlined),
-                            label: Text(isValid ? 'Registrar abono de ${_format(suggested)}' : 'Indica un monto válido'),
+                            label: Text(
+                              isValid
+                                  ? 'Registrar abono de ${_format(suggested, selectedPaymentCurrency)}'
+                                  : 'Indica un monto válido',
+                            ),
                           ),
                         ),
                       ],
@@ -1832,14 +3387,30 @@ class _MainScreenState extends State<MainScreen> {
     );
   }
 
-  Widget _paymentSimulationRow(String label, double amount, {bool emphasize = false}) {
+  Widget _paymentSimulationRow(
+    String label,
+    double amount, {
+    String currency = 'PEN',
+    bool emphasize = false,
+  }) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(label, style: TextStyle(fontWeight: emphasize ? FontWeight.bold : FontWeight.normal)),
-          Text(_format(amount), style: TextStyle(fontWeight: FontWeight.bold, color: emphasize ? AppColors.pastelMint : null)),
+          Text(
+            label,
+            style: TextStyle(
+              fontWeight: emphasize ? FontWeight.bold : FontWeight.normal,
+            ),
+          ),
+          Text(
+            _format(amount, currency),
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              color: emphasize ? AppColors.pastelMint : null,
+            ),
+          ),
         ],
       ),
     );
@@ -1851,9 +3422,15 @@ class _MainScreenState extends State<MainScreen> {
       children: [
         _planningSwitcher(),
         const SizedBox(height: 16),
-        const Text('Cuotas de tarjetas', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+        const Text(
+          'Cuotas de tarjetas',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        ),
         const SizedBox(height: 6),
-        const Text('El gasto aparece una sola vez por el total. Los abonos de tarjeta reducen la deuda y quedan registrados como pagos.', style: TextStyle(fontSize: 12, color: Colors.grey)),
+        const Text(
+          'El gasto aparece una sola vez por el total. Los abonos de tarjeta reducen la deuda y quedan registrados como pagos.',
+          style: TextStyle(fontSize: 12, color: Colors.grey),
+        ),
         const SizedBox(height: 10),
         OutlinedButton.icon(
           onPressed: _showCardPaymentSimulator,
@@ -1862,101 +3439,161 @@ class _MainScreenState extends State<MainScreen> {
         ),
         const SizedBox(height: 14),
         if (_creditInstallmentPlans().isEmpty)
-          const Text('No hay compras en cuotas registradas.', style: TextStyle(color: Colors.grey, fontSize: 13))
+          const Text(
+            'No hay compras en cuotas registradas.',
+            style: TextStyle(color: Colors.grey, fontSize: 13),
+          )
         else
           ..._creditInstallmentPlans().map((plan) {
             final planId = plan['installmentPlanId'] as String;
             final total = (plan['installmentTotal'] as num).toInt();
-            final paid = (plan['installmentPaid'] as num? ?? 0).toInt() + allTransactions.where((tx) => tx['installmentPlanId'] == planId && tx['type'] == 'INCOME' && !(tx['description']?.toString().startsWith('Abono histórico') ?? false)).length;
-            final amount = (plan['installmentAmount'] as num).toDouble();
+            final paid =
+                (plan['installmentPaid'] as num? ?? 0).toInt() +
+                allTransactions
+                    .where(
+                      (tx) =>
+                          tx['installmentPlanId'] == planId &&
+                          tx['type'] == 'INCOME' &&
+                          !(tx['description']?.toString().startsWith(
+                                'Abono histórico',
+                              ) ??
+                              false),
+                    )
+                    .length;
+            final planAccount = accounts
+                .cast<Map<String, dynamic>?>()
+                .firstWhere(
+                  (account) => account?['id'] == plan['accountId'],
+                  orElse: () => null,
+                );
+            final accountCurrency =
+                planAccount?['currency'] as String? ?? 'PEN';
+            final installmentCurrency =
+                plan['installmentCurrency'] as String? ?? accountCurrency;
+            final amount =
+                ((plan['installmentOriginalAmount'] as num?) ??
+                        (plan['installmentAmount'] as num))
+                    .toDouble();
+            final purchaseEquivalent = (plan['installmentAmount'] as num)
+                .toDouble();
+            final convertedAmountLabel = installmentCurrency == accountCurrency
+                ? ''
+                : ' (≈ ${_format(purchaseEquivalent, accountCurrency)} al cambio de compra)';
             final pending = total - paid;
             return Card(
               margin: const EdgeInsets.only(bottom: 10),
               child: ListTile(
-                leading: const CircleAvatar(backgroundColor: Color(0x22F6BD60), child: Icon(Icons.credit_card, color: AppColors.pastelHoney)),
-                title: Text(plan['description']?.toString().isNotEmpty == true ? plan['description'].toString() : 'Compra en cuotas', style: const TextStyle(fontWeight: FontWeight.bold)),
-                subtitle: Text('${plan['account']} • $paid de $total pagadas • ${_format(amount)} por cuota\nPendientes: $pending'),
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0x22F6BD60),
+                  child: Icon(Icons.credit_card, color: AppColors.pastelHoney),
+                ),
+                title: Text(
+                  plan['description']?.toString().isNotEmpty == true
+                      ? plan['description'].toString()
+                      : 'Compra en cuotas',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                subtitle: Text(
+                  '${plan['account']} • $paid de $total pagadas • ${_format(amount, installmentCurrency)} por cuota$convertedAmountLabel\nPendientes: $pending',
+                ),
                 isThreeLine: true,
                 trailing: Wrap(
                   spacing: 0,
                   children: [
-                    IconButton(tooltip: 'Editar cuota', icon: const Icon(Icons.edit_outlined, size: 20), onPressed: () => _editInstallmentPlan(plan)),
-                    if (pending > 0) IconButton(tooltip: 'Registrar abono', icon: const Icon(Icons.payments_outlined, color: AppColors.pastelMint), onPressed: () => _registerInstallmentPayment(plan)),
+                    IconButton(
+                      tooltip: 'Editar cuota',
+                      icon: const Icon(Icons.edit_outlined, size: 20),
+                      onPressed: () => _editInstallmentPlan(plan),
+                    ),
+                    if (pending > 0)
+                      IconButton(
+                        tooltip: 'Registrar abono',
+                        icon: const Icon(
+                          Icons.payments_outlined,
+                          color: AppColors.pastelMint,
+                        ),
+                        onPressed: () => _registerInstallmentPayment(plan),
+                      ),
                   ],
                 ),
               ),
             );
           }),
         if (planningSection != 0) ...[
-        const SizedBox(height: 24),
-        // Metas de Ahorro
-        const Text(
-          'Metas de Ahorro',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-        ),
-        const SizedBox(height: 10),
-        if (savingsGoals.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 8),
-            child: Text(
-              'No hay metas activas. Presiona + para crear una.',
-              style: TextStyle(color: Colors.grey, fontSize: 13),
-            ),
-          )
-        else
-          ...savingsGoals.map((g) {
-            final target = (g['targetAmount'] as num).toDouble();
-            final saved = (g['currentSavedAmount'] as num).toDouble();
-            final curr = g['currency'] as String? ?? 'PEN';
-            final progress = (saved / (target > 0 ? target : 1)).clamp(
-              0.0,
-              1.0,
-            );
-
-            return Card(
-              margin: const EdgeInsets.only(bottom: 10),
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          g['name'],
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 15,
-                          ),
-                        ),
-                        Text(
-                          '${(progress * 100).toInt()}%',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: AppColors.pastelMint,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    LinearProgressIndicator(
-                      value: progress,
-                      backgroundColor: Colors.grey.withOpacity(0.2),
-                      color: AppColors.pastelMint,
-                      minHeight: 8,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '${_format(saved, curr)} de ${_format(target, curr)}',
-                      style: const TextStyle(fontSize: 12, color: Colors.grey),
-                    ),
-                  ],
-                ),
+          const SizedBox(height: 24),
+          // Metas de Ahorro
+          const Text(
+            'Metas de Ahorro',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 10),
+          if (savingsGoals.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                'No hay metas activas. Presiona + para crear una.',
+                style: TextStyle(color: Colors.grey, fontSize: 13),
               ),
-            );
-          }),
+            )
+          else
+            ...savingsGoals.map((g) {
+              final target = (g['targetAmount'] as num).toDouble();
+              final saved = _goalSavedAmount(
+                Map<String, dynamic>.from(g as Map),
+              );
+              final curr = g['currency'] as String? ?? 'PEN';
+              final progress = (saved / (target > 0 ? target : 1)).clamp(
+                0.0,
+                1.0,
+              );
+
+              return Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            g['name'],
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 15,
+                            ),
+                          ),
+                          Text(
+                            '${(progress * 100).toInt()}%',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: AppColors.pastelMint,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      LinearProgressIndicator(
+                        value: progress,
+                        backgroundColor: Colors.grey.withOpacity(0.2),
+                        color: AppColors.pastelMint,
+                        minHeight: 8,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '${_format(saved, curr)} de ${_format(target, curr)}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }),
         ],
 
         const SizedBox(height: 24),
@@ -1968,7 +3605,7 @@ class _MainScreenState extends State<MainScreen> {
         ),
         const SizedBox(height: 10),
         const Text(
-          'Toca un pago para configurar el registro automático. La app registra el gasto al abrirse en o después del vencimiento y avisa ese día; no realiza el cargo bancario.',
+          'Registra el pago con el icono de billete y completa el formulario de gasto. Si activas el registro automático, la app crea el gasto con los datos guardados al abrirse en o después del vencimiento; no realiza el cargo bancario.',
           style: TextStyle(fontSize: 12, color: Colors.grey),
         ),
         const SizedBox(height: 10),
@@ -1982,16 +3619,38 @@ class _MainScreenState extends State<MainScreen> {
           )
         else
           ...subscriptions.map((s) {
+            final item = Map<String, dynamic>.from(s as Map);
+            final subscriptionId = item['id'] as int;
+            final dueDate = _nextSubscriptionDueDate(item);
+            final dueDateString = AutomaticPaymentSchedule.formatDate(dueDate);
+            final paidPayment = _subscriptionPaymentForDueDate(
+              subscriptionId,
+              dueDate,
+            );
+            final paymentHistory = _subscriptionPaymentHistory(subscriptionId);
+            final lastPayment = paymentHistory.isEmpty
+                ? null
+                : paymentHistory.first;
             final curr = s['currency'] as String? ?? 'PEN';
             final autoPayment = (s['autoPayment'] as int? ?? 0) == 1;
-            final variableAmount = (s['amountType'] as String? ?? 'FIXED') == 'VARIABLE';
+            final variableAmount =
+                (s['amountType'] as String? ?? 'FIXED') == 'VARIABLE';
             final estimatedAmount = (s['amount'] as num?)?.toDouble() ?? 0;
+            final paidDate = paidPayment == null
+                ? null
+                : DateTime.tryParse(paidPayment['date'] as String? ?? '');
+            final lastDueDate = lastPayment == null
+                ? null
+                : DateTime.tryParse(
+                    lastPayment['subscriptionDueDate'] as String? ?? '',
+                  );
+            final lastPaidDate = lastPayment == null
+                ? null
+                : DateTime.tryParse(lastPayment['date'] as String? ?? '');
             return Card(
               margin: const EdgeInsets.only(bottom: 10),
               child: ListTile(
-                onTap: () => _showSubscriptionAutomationDialog(
-                  Map<String, dynamic>.from(s as Map),
-                ),
+                onTap: () => _showSubDialog(subscriptionToEdit: item),
                 leading: CircleAvatar(
                   backgroundColor: AppColors.pastelHoney.withOpacity(0.2),
                   child: const Icon(
@@ -2004,22 +3663,75 @@ class _MainScreenState extends State<MainScreen> {
                   style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
                 subtitle: Text(
-                  'Vence el día ${s['dueDay']} de cada mes • ${s['accountName']}${variableAmount ? ' • Monto variable' : ''}${autoPayment ? ' • Registro automático' : ''}',
+                  'Vence el día ${s['dueDay']} de cada mes • ${s['accountName']}${variableAmount ? ' • Monto variable' : ''}${autoPayment ? ' • Registro automático' : ''}\n'
+                  'Próximo vencimiento ${DateFormat('dd/MM/yyyy').format(dueDate)} • '
+                  '${paidPayment == null ? 'Pendiente' : 'Pagado el ${paidDate == null ? '-' : DateFormat('dd/MM/yyyy').format(paidDate)}'}'
+                  '${lastPayment != null && lastPayment['subscriptionDueDate'] != dueDateString && lastDueDate != null && lastPaidDate != null ? '\nÚltimo pago: ${DateFormat('dd/MM/yyyy').format(lastPaidDate)} (venc. ${DateFormat('dd/MM/yyyy').format(lastDueDate)})' : ''}',
                 ),
-                trailing: Row(
+                isThreeLine: true,
+                trailing: Column(
                   mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Text(
                       variableAmount
-                          ? (estimatedAmount > 0 ? 'Estimado ${_format(estimatedAmount, curr)}' : 'Monto pendiente')
+                          ? (estimatedAmount > 0
+                                ? 'Estimado ${_format(estimatedAmount, curr)}'
+                                : 'Monto pendiente')
                           : _format(s['amount'], curr),
                       style: const TextStyle(
                         fontWeight: FontWeight.w800,
                         color: AppColors.pastelCoral,
                       ),
                     ),
-                    const SizedBox(width: 4),
-                    const Icon(Icons.settings_outlined, size: 18),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: paidPayment == null
+                              ? 'Registrar pago'
+                              : 'Ver pago registrado',
+                          icon: Icon(
+                            paidPayment == null
+                                ? Icons.payments_outlined
+                                : Icons.receipt_long_outlined,
+                          ),
+                          color: paidPayment == null
+                              ? AppColors.pastelMint
+                              : AppColors.pastelSage,
+                          onPressed: paidPayment == null
+                              ? () => _registerSubscriptionPayment(item)
+                              : () => _showTransactionDetail(paidPayment),
+                        ),
+                        PopupMenuButton<String>(
+                          tooltip: 'Opciones',
+                          onSelected: (value) {
+                            if (value == 'edit') {
+                              _showSubDialog(subscriptionToEdit: item);
+                            } else if (value == 'link-existing') {
+                              _linkExistingSubscriptionPayment(item);
+                            } else {
+                              _showSubscriptionAutomationDialog(item);
+                            }
+                          },
+                          itemBuilder: (context) => const [
+                            PopupMenuItem(
+                              value: 'edit',
+                              child: Text('Editar pago'),
+                            ),
+                            PopupMenuItem(
+                              value: 'automation',
+                              child: Text('Recordatorios y automatización'),
+                            ),
+                            PopupMenuItem(
+                              value: 'link-existing',
+                              child: Text('Vincular gasto existente'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               ),
@@ -2038,28 +3750,140 @@ class _MainScreenState extends State<MainScreen> {
       children: [
         _planningSwitcher(),
         const SizedBox(height: 16),
-        Row(children: [
-          Expanded(child: Text('Deudas', style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold))),
-          FilledButton.icon(onPressed: _showPersonalDebtDialog, icon: const Icon(Icons.add), label: const Text('Nueva')),
-        ]),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Deudas',
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            FilledButton.icon(
+              onPressed: _showPersonalDebtDialog,
+              icon: const Icon(Icons.add),
+              label: const Text('Nueva'),
+            ),
+          ],
+        ),
         const SizedBox(height: 8),
-        Text('Registra lo que debes fuera del hogar o lo que debes reponer a tus propias cuentas.', style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: Colors.grey)),
+        Text(
+          'Las deudas del hogar pendientes se mantienen aquí entre meses hasta registrar el pago. También puedes registrar obligaciones personales.',
+          style: Theme.of(
+            context,
+          ).textTheme.bodyMedium?.copyWith(color: Colors.grey),
+        ),
         const SizedBox(height: 16),
+        if (localHouseholdProfile != null) ...[
+          const Text(
+            'Deudas pendientes del hogar',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          if (householdDebts.isEmpty)
+            const Card(
+              child: ListTile(
+                leading: Icon(Icons.check_circle_outline),
+                title: Text('No hay deudas pendientes del hogar'),
+              ),
+            )
+          else
+            ...householdDebts.map(
+              (debt) => Card(
+                child: ListTile(
+                  leading: const Icon(
+                    Icons.people_outline,
+                    color: AppColors.pastelLavender,
+                  ),
+                  title: Text(
+                    '${debt['fromName']} → ${debt['toName']}',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    'Pendiente: ${_format(debt['amount'] as num)}',
+                  ),
+                  trailing: TextButton(
+                    onPressed: () => _showSettleDebtDialog(debt),
+                    child: const Text('Registrar pago'),
+                  ),
+                ),
+              ),
+            ),
+          const SizedBox(height: 16),
+          const Divider(),
+          const SizedBox(height: 8),
+          const Text(
+            'Deudas personales',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+        ],
         if (personalDebts.isEmpty)
-          Card(child: Padding(padding: const EdgeInsets.all(24), child: Column(children: const [Icon(Icons.handshake_outlined, size: 44, color: AppColors.pastelSage), SizedBox(height: 10), Text('Aún no tienes deudas registradas'), Text('Usa “Nueva” para registrar una obligación personal.', textAlign: TextAlign.center)])))
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                children: const [
+                  Icon(
+                    Icons.handshake_outlined,
+                    size: 44,
+                    color: AppColors.pastelSage,
+                  ),
+                  SizedBox(height: 10),
+                  Text('Aún no tienes deudas personales registradas'),
+                  Text(
+                    'Usa “Nueva” para registrar una obligación personal.',
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              ),
+            ),
+          )
         else
           ...personalDebts.map((debt) {
             final total = (debt['amount'] as num).toDouble();
             final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
             final remaining = (total - paid).clamp(0, total).toDouble();
             final self = debt['direction'] == 'TO_SELF';
+            final receivable = debt['direction'] == 'FROM_THIRD_PARTY';
             return Card(
               child: ListTile(
-                leading: CircleAvatar(backgroundColor: (self ? AppColors.pastelSky : AppColors.pastelHoney).withOpacity(.18), child: Icon(self ? Icons.account_balance_wallet_outlined : Icons.person_outline, color: self ? AppColors.pastelSky : AppColors.pastelHoney)),
-                title: Text(debt['title'] as String, style: const TextStyle(fontWeight: FontWeight.bold)),
-                subtitle: Text('${self ? 'Reponer a' : 'Acreedor'}: ${self ? (debt['accountId'] == null ? 'Mi cuenta' : 'Cuenta vinculada') : (debt['creditorName'] ?? 'Tercero')}\n${debt['status'] == 'PAID' ? 'Pagada' : 'Pendiente: ${_format(remaining, debt['currency'] as String? ?? 'PEN')}'}'),
+                leading: CircleAvatar(
+                  backgroundColor:
+                      (self ? AppColors.pastelSky : AppColors.pastelHoney)
+                          .withOpacity(.18),
+                  child: Icon(
+                    self
+                        ? Icons.account_balance_wallet_outlined
+                        : Icons.person_outline,
+                    color: self ? AppColors.pastelSky : AppColors.pastelHoney,
+                  ),
+                ),
+                title: Text(
+                  debt['title'] as String,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                subtitle: Text(
+                  '${receivable
+                      ? 'Te debe'
+                      : self
+                      ? 'Reponer a'
+                      : 'Acreedor'}: ${self ? (debt['accountId'] == null ? 'Mi cuenta' : 'Cuenta vinculada') : (debt['creditorName'] ?? 'Tercero')}\n${debt['status'] == 'PAID' ? (receivable ? 'Cobrado' : 'Pagada') : 'Pendiente: ${_format(remaining, debt['currency'] as String? ?? 'PEN')}'}',
+                ),
                 isThreeLine: true,
-                trailing: debt['status'] == 'PAID' ? const Icon(Icons.check_circle, color: AppColors.pastelMint) : IconButton(tooltip: 'Registrar abono', icon: const Icon(Icons.payments_outlined), onPressed: () => _showDebtPaymentDialog(debt)),
+                trailing: debt['status'] == 'PAID'
+                    ? const Icon(
+                        Icons.check_circle,
+                        color: AppColors.pastelMint,
+                      )
+                    : IconButton(
+                        tooltip: receivable
+                            ? 'Registrar cobro'
+                            : 'Registrar abono',
+                        icon: const Icon(Icons.payments_outlined),
+                        onPressed: () => _showDebtPaymentDialog(debt),
+                      ),
               ),
             );
           }),
@@ -2075,45 +3899,327 @@ class _MainScreenState extends State<MainScreen> {
     final noteCtrl = TextEditingController();
     var direction = 'TO_THIRD_PARTY';
     int? accountId;
-    await showModalBottomSheet<void>(context: context, isScrollControlled: true, builder: (ctx) => StatefulBuilder(builder: (ctx, setM) => Padding(
-      padding: EdgeInsets.fromLTRB(20, 20, 20, MediaQuery.of(ctx).viewInsets.bottom + 20),
-      child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('Nueva deuda', style: Theme.of(ctx).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold)),
-        const SizedBox(height: 12),
-        SegmentedButton<String>(segments: const [ButtonSegment(value: 'TO_THIRD_PARTY', label: Text('A un tercero'), icon: Icon(Icons.person_outline)), ButtonSegment(value: 'TO_SELF', label: Text('A mí mismo'), icon: Icon(Icons.account_balance_wallet_outlined))], selected: {direction}, onSelectionChanged: (v) => setM(() => direction = v.first)),
-        const SizedBox(height: 12),
-        TextField(controller: titleCtrl, decoration: const InputDecoration(labelText: 'Concepto', hintText: 'Ej. Reponer retiro de ahorro')),
-        if (direction == 'TO_THIRD_PARTY') TextField(controller: personCtrl, decoration: const InputDecoration(labelText: 'Persona o entidad')),
-        if (direction == 'TO_SELF') DropdownButtonFormField<int>(value: accountId, decoration: const InputDecoration(labelText: 'Cuenta a la que debo reponer'), items: accounts.map((a) => DropdownMenuItem(value: a['id'] as int, child: Text(a['name'] as String))).toList(), onChanged: (v) => setM(() => accountId = v)),
-        TextField(controller: amountCtrl, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Monto')),
-        TextField(controller: noteCtrl, decoration: const InputDecoration(labelText: 'Nota (opcional)')),
-        const SizedBox(height: 16),
-        SizedBox(width: double.infinity, child: FilledButton(onPressed: () async { final amount = double.tryParse(amountCtrl.text); if (titleCtrl.text.trim().isEmpty || amount == null || amount <= 0 || (direction == 'TO_SELF' && accountId == null)) return; await LocalDbService.insertLocalPersonalDebt(title: titleCtrl.text, direction: direction, creditorName: direction == 'TO_THIRD_PARTY' ? personCtrl.text : null, accountId: accountId, amount: amount, currency: 'PEN', note: noteCtrl.text); if (ctx.mounted) Navigator.pop(ctx); await loadLocalData(); }, child: const Text('Guardar deuda'))),
-      ])),
-    )));
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setM) => Padding(
+          padding: EdgeInsets.fromLTRB(
+            20,
+            20,
+            20,
+            MediaQuery.of(ctx).viewInsets.bottom + 20,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Nueva deuda',
+                  style: Theme.of(
+                    ctx,
+                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                      value: 'TO_THIRD_PARTY',
+                      label: Text('Yo debo'),
+                      icon: Icon(Icons.person_outline),
+                    ),
+                    ButtonSegment(
+                      value: 'FROM_THIRD_PARTY',
+                      label: Text('Me deben'),
+                      icon: Icon(Icons.call_received_outlined),
+                    ),
+                    ButtonSegment(
+                      value: 'TO_SELF',
+                      label: Text('Mi cuenta'),
+                      icon: Icon(Icons.account_balance_wallet_outlined),
+                    ),
+                  ],
+                  selected: {direction},
+                  onSelectionChanged: (v) => setM(() => direction = v.first),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: titleCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Concepto',
+                    hintText: 'Ej. Reponer retiro de ahorro',
+                  ),
+                ),
+                if (direction == 'TO_THIRD_PARTY')
+                  TextField(
+                    controller: personCtrl,
+                    decoration: const InputDecoration(labelText: 'Acreedor'),
+                  ),
+                if (direction == 'FROM_THIRD_PARTY')
+                  TextField(
+                    controller: personCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Persona que te debe',
+                    ),
+                  ),
+                if (direction == 'TO_SELF')
+                  DropdownButtonFormField<int>(
+                    value: accountId,
+                    decoration: const InputDecoration(
+                      labelText: 'Cuenta a la que debo reponer',
+                    ),
+                    items: accounts
+                        .map(
+                          (a) => DropdownMenuItem(
+                            value: a['id'] as int,
+                            child: Text(a['name'] as String),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setM(() => accountId = v),
+                  ),
+                TextField(
+                  controller: amountCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(labelText: 'Monto'),
+                ),
+                TextField(
+                  controller: noteCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Nota (opcional)',
+                  ),
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () async {
+                      final amount = double.tryParse(amountCtrl.text);
+                      if (titleCtrl.text.trim().isEmpty ||
+                          amount == null ||
+                          amount <= 0 ||
+                          (direction != 'TO_SELF' &&
+                              personCtrl.text.trim().isEmpty) ||
+                          (direction == 'TO_SELF' && accountId == null))
+                        return;
+                      await LocalDbService.insertLocalPersonalDebt(
+                        title: titleCtrl.text,
+                        direction: direction,
+                        creditorName: direction != 'TO_SELF'
+                            ? personCtrl.text
+                            : null,
+                        accountId: accountId,
+                        amount: amount,
+                        currency: 'PEN',
+                        note: noteCtrl.text,
+                      );
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      await loadLocalData();
+                    },
+                    child: const Text('Guardar deuda'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _showDebtPaymentDialog(Map<String, dynamic> debt) async {
     final total = (debt['amount'] as num).toDouble();
     final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+    if (debt['direction'] == 'FROM_THIRD_PARTY') {
+      final currency = debt['currency'] as String? ?? 'PEN';
+      final eligibleAccounts = accounts
+          .cast<Map<String, dynamic>>()
+          .where(
+            (account) => (account['currency'] as String? ?? 'PEN') == currency,
+          )
+          .toList();
+      if (eligibleAccounts.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'No tienes una cuenta disponible en $currency para registrar el cobro.',
+            ),
+          ),
+        );
+        return;
+      }
+      final nonCreditAccounts = eligibleAccounts.where((account) {
+        return !(account['type'] as String? ?? '').toLowerCase().contains(
+          'crédito',
+        );
+      }).toList();
+      var selectedAccountId = eligibleAccounts.first['id'] as int;
+      if (nonCreditAccounts.isNotEmpty) {
+        selectedAccountId =
+            nonCreditAccounts.any(
+              (account) => account['id'] == debt['accountId'],
+            )
+            ? debt['accountId'] as int
+            : nonCreditAccounts.first['id'] as int;
+      } else if (eligibleAccounts.any(
+        (account) => account['id'] == debt['accountId'],
+      )) {
+        selectedAccountId = debt['accountId'] as int;
+      }
+      final ctrl = TextEditingController(
+        text: (total - paid).toStringAsFixed(2),
+      );
+      final saved = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setM) => AlertDialog(
+            title: const Text('Registrar cobro'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<int>(
+                  value: selectedAccountId,
+                  decoration: const InputDecoration(labelText: 'Recibir en'),
+                  items: eligibleAccounts
+                      .map(
+                        (account) => DropdownMenuItem<int>(
+                          value: account['id'] as int,
+                          child: Text(account['name'] as String),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (value) {
+                    if (value != null) {
+                      setM(() => selectedAccountId = value);
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Selecciona la cuenta donde recibiste el dinero. Usa la tarjeta solo si el pago se abonó directamente a ella.',
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+                TextField(
+                  controller: ctrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: 'Monto cobrado ($currency)',
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancelar'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Guardar'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (saved != true) return;
+      final payment = double.tryParse(ctrl.text.replaceAll(',', '.')) ?? 0;
+      if (payment <= 0 || payment > total - paid + 0.005) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Ingresa un monto válido dentro del saldo pendiente.',
+            ),
+          ),
+        );
+        return;
+      }
+      final profile = localHouseholdProfile!;
+      final activeMemberId =
+          profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
+      final members = (profile['members'] as List<dynamic>)
+          .cast<Map<String, dynamic>>();
+      final member = members.firstWhere(
+        (item) => item['id'] == activeMemberId,
+        orElse: () => {
+          'id': activeMemberId,
+          'name': profile['ownerName'] as String? ?? 'Usuario',
+        },
+      );
+      final account = eligibleAccounts.firstWhere(
+        (item) => item['id'] == selectedAccountId,
+      );
+      await LocalDbService.recordPersonalDebtPayment(
+        debtId: debt['id'] as int,
+        accountId: selectedAccountId,
+        accountName: account['name'] as String,
+        amount: payment,
+        date: DateFormat('yyyy-MM-dd').format(DateTime.now()),
+        memberId: activeMemberId,
+        paidBy: member['name'] as String,
+      );
+      await loadLocalData();
+      return;
+    }
+
     final ctrl = TextEditingController(text: (total - paid).toStringAsFixed(2));
-    final saved = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(title: const Text('Registrar abono'), content: TextField(controller: ctrl, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Monto del abono')), actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Guardar'))]));
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Registrar abono'),
+        content: TextField(
+          controller: ctrl,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: 'Monto del abono'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Guardar'),
+          ),
+        ],
+      ),
+    );
     if (saved != true) return;
     final payment = double.tryParse(ctrl.text) ?? 0;
     if (payment <= 0) return;
-    await LocalDbService.updatePersonalDebtPayment(id: debt['id'] as int, paidAmount: paid + payment);
+    await LocalDbService.updatePersonalDebtPayment(
+      id: debt['id'] as int,
+      paidAmount: paid + payment,
+    );
     await loadLocalData();
   }
 
   Widget _planningSwitcher() {
     return SegmentedButton<int>(
       segments: const [
-        ButtonSegment(value: 0, label: Text('Pagos'), icon: Icon(Icons.event_note_outlined)),
-        ButtonSegment(value: 1, label: Text('Metas'), icon: Icon(Icons.savings_outlined)),
-        ButtonSegment(value: 2, label: Text('Deudas'), icon: Icon(Icons.handshake_outlined)),
+        ButtonSegment(
+          value: 0,
+          label: Text('Pagos'),
+          icon: Icon(Icons.event_note_outlined),
+        ),
+        ButtonSegment(
+          value: 1,
+          label: Text('Metas'),
+          icon: Icon(Icons.savings_outlined),
+        ),
+        ButtonSegment(
+          value: 2,
+          label: Text('Deudas'),
+          icon: Icon(Icons.handshake_outlined),
+        ),
       ],
       selected: {planningSection},
-      onSelectionChanged: (value) => setState(() => planningSection = value.first),
+      onSelectionChanged: (value) =>
+          setState(() => planningSection = value.first),
     );
   }
 
@@ -2129,37 +4235,106 @@ class _MainScreenState extends State<MainScreen> {
       children: [
         _planningSwitcher(),
         const SizedBox(height: 16),
-        const Text('Metas de Ahorro', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+        const Text(
+          'Metas de Ahorro',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        ),
         const SizedBox(height: 8),
-        const Text('Aparta objetivos de ahorro y revisa cuánto te falta para alcanzarlos.', style: TextStyle(fontSize: 12, color: Colors.grey)),
+        const Text(
+          'Aparta objetivos de ahorro y revisa cuánto te falta para alcanzarlos.',
+          style: TextStyle(fontSize: 12, color: Colors.grey),
+        ),
         const SizedBox(height: 12),
         if (savingsGoals.isEmpty)
-          const Text('No hay metas activas. Presiona + para crear una.', style: TextStyle(color: Colors.grey, fontSize: 13))
+          const Text(
+            'No hay metas activas. Presiona + para crear una.',
+            style: TextStyle(color: Colors.grey, fontSize: 13),
+          )
         else
           ...savingsGoals.map((g) {
             final target = (g['targetAmount'] as num).toDouble();
-            final saved = (g['currentSavedAmount'] as num).toDouble();
+            final saved = _goalSavedAmount(Map<String, dynamic>.from(g as Map));
             final curr = g['currency'] as String? ?? 'PEN';
-            final progress = (saved / (target > 0 ? target : 1)).clamp(0.0, 1.0);
+            final progress = (saved / (target > 0 ? target : 1)).clamp(
+              0.0,
+              1.0,
+            );
             return Card(
               margin: const EdgeInsets.only(bottom: 10),
               child: Padding(
                 padding: const EdgeInsets.all(14),
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                    Expanded(child: Text(g['name'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15))),
-                    Text('${(progress * 100).toInt()}%', style: const TextStyle(fontWeight: FontWeight.bold, color: AppColors.pastelMint)),
-                  ]),
-                  const SizedBox(height: 8),
-                  LinearProgressIndicator(value: progress, minHeight: 8, borderRadius: BorderRadius.circular(4), color: AppColors.pastelMint),
-                  const SizedBox(height: 6),
-                  Text('${_format(saved, curr)} de ${_format(target, curr)}', style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                ]),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            g['name'],
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 15,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '${(progress * 100).toInt()}%',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            color: AppColors.pastelMint,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    LinearProgressIndicator(
+                      value: progress,
+                      minHeight: 8,
+                      borderRadius: BorderRadius.circular(4),
+                      color: AppColors.pastelMint,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '${_format(saved, curr)} de ${_format(target, curr)}',
+                      style: const TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
+                  ],
+                ),
               ),
             );
           }),
       ],
     );
+  }
+
+  double _goalSavedAmount(Map<String, dynamic> goal) {
+    final rawIds = goal['accountIds'] as String?;
+    if (rawIds == null || rawIds.isEmpty) {
+      return (goal['currentSavedAmount'] as num? ?? 0).toDouble();
+    }
+    final decoded = jsonDecode(rawIds);
+    if (decoded is! List) {
+      throw const FormatException(
+        'Las cuentas asociadas a la meta no son válidas.',
+      );
+    }
+    if (decoded.isEmpty) {
+      return (goal['currentSavedAmount'] as num? ?? 0).toDouble();
+    }
+    final accountIds = decoded.map((value) => value as int).toSet();
+    final goalCurrency = goal['currency'] as String? ?? 'PEN';
+    return accounts
+        .where(
+          (account) =>
+              accountIds.contains(account['id']) &&
+              (account['currency'] as String? ?? 'PEN') == goalCurrency,
+        )
+        .fold<double>(
+          0,
+          (total, account) =>
+              total + ((account['balance'] as num?)?.toDouble() ?? 0),
+        );
   }
 
   Widget _buildCategoriesTab(bool isWide) {
@@ -2173,9 +4348,20 @@ class _MainScreenState extends State<MainScreen> {
     return ListView(
       padding: EdgeInsets.symmetric(horizontal: isWide ? 28 : 16, vertical: 16),
       children: [
-        const Text(
-          'Mis categorías y tipos',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Mis categorías y tipos',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _showCatDialog,
+              icon: const Icon(Icons.add),
+              label: const Text('Categoría'),
+            ),
+          ],
         ),
         const SizedBox(height: 16),
 
@@ -2330,7 +4516,156 @@ class _MainScreenState extends State<MainScreen> {
               )
               .toList(),
         ),
+        const SizedBox(height: 24),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Medios y tipos de transacción',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _showTransactionMethodDialog,
+              icon: const Icon(Icons.add),
+              label: const Text('Agregar tipo'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        FutureBuilder<List<Map<String, dynamic>>>(
+          future: LocalDbService.getLocalTransactionMethods(),
+          builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              return Text('No se pudieron cargar los tipos: ${snapshot.error}');
+            }
+            if (!snapshot.hasData) {
+              return const LinearProgressIndicator();
+            }
+            return Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: snapshot.data!.map((method) {
+                final isDefault = method['isDefault'] == 1;
+                return Chip(
+                  label: Text(method['name'] as String),
+                  onDeleted: isDefault
+                      ? null
+                      : () => _confirmDeleteTransactionMethod(method),
+                  deleteIcon: isDefault ? null : const Icon(Icons.close),
+                  avatar: Icon(
+                    method['appliesTo'] == 'INCOME'
+                        ? Icons.south_west
+                        : method['appliesTo'] == 'EXPENSE'
+                        ? Icons.north_east
+                        : Icons.swap_horiz,
+                    size: 16,
+                  ),
+                );
+              }).toList(),
+            );
+          },
+        ),
       ],
+    );
+  }
+
+  void _showTransactionMethodDialog() {
+    final nameController = TextEditingController();
+    var appliesTo = 'BOTH';
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Nuevo medio o tipo'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameController,
+                autofocus: true,
+                decoration: const InputDecoration(labelText: 'Nombre'),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                value: appliesTo,
+                decoration: const InputDecoration(labelText: 'Se usa en'),
+                items: const [
+                  DropdownMenuItem(
+                    value: 'BOTH',
+                    child: Text('Ingresos y gastos'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'EXPENSE',
+                    child: Text('Solo gastos'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'INCOME',
+                    child: Text('Solo ingresos'),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => appliesTo = value);
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (nameController.text.trim().isEmpty) return;
+                try {
+                  await LocalDbService.insertLocalTransactionMethod(
+                    name: nameController.text,
+                    appliesTo: appliesTo,
+                  );
+                  if (dialogContext.mounted) Navigator.pop(dialogContext);
+                  if (mounted) setState(() {});
+                } on StateError catch (error) {
+                  if (!dialogContext.mounted) return;
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(
+                    SnackBar(content: Text(error.message.toString())),
+                  );
+                }
+              },
+              child: const Text('Agregar'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _confirmDeleteTransactionMethod(Map<String, dynamic> method) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('¿Quitar este tipo?'),
+        content: Text(
+          'Se quitará "${method['name']}" de las opciones nuevas. Los movimientos guardados no cambiarán.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              await LocalDbService.deleteLocalTransactionMethod(
+                method['id'] as int,
+              );
+              if (!dialogContext.mounted) return;
+              Navigator.pop(dialogContext);
+              if (mounted) setState(() {});
+            },
+            child: const Text('Quitar'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -2369,32 +4704,56 @@ class _MainScreenState extends State<MainScreen> {
               ListTile(
                 leading: const Icon(Icons.people_alt_outlined),
                 title: const Text('Perfil local y hogar'),
-                subtitle: Text(localHouseholdProfile?['name'] as String? ?? 'Configura tu hogar'),
+                subtitle: Text(
+                  localHouseholdProfile?['name'] as String? ??
+                      'Configura tu hogar',
+                ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: _showLocalHouseholdProfile,
               ),
               ListTile(
-                leading: const Icon(Icons.description_outlined, color: AppColors.pastelSky),
+                leading: const Icon(
+                  Icons.description_outlined,
+                  color: AppColors.pastelSky,
+                ),
                 title: const Text('Exportar logs'),
-                subtitle: const Text('Consulta y exporta los registros técnicos de la app'),
+                subtitle: const Text(
+                  'Consulta y exporta los registros técnicos de la app',
+                ),
                 onTap: _showExportLogModal,
               ),
               ListTile(
-                leading: const Icon(Icons.backup_outlined, color: AppColors.pastelMint),
+                leading: const Icon(
+                  Icons.backup_outlined,
+                  color: AppColors.pastelMint,
+                ),
                 title: const Text('Exportar base de datos'),
-                subtitle: const Text('Guarda una copia de tus cuentas y movimientos'),
+                subtitle: const Text(
+                  'Guarda una copia de tus cuentas y movimientos',
+                ),
                 onTap: () => _exportDatabase(settingsContext),
               ),
               ListTile(
-                leading: const Icon(Icons.restore_outlined, color: AppColors.pastelHoney),
+                leading: const Icon(
+                  Icons.restore_outlined,
+                  color: AppColors.pastelHoney,
+                ),
                 title: const Text('Cargar base de datos'),
-                subtitle: const Text('Reemplaza los datos locales con una copia exportada'),
+                subtitle: const Text(
+                  'Reemplaza los datos locales con una copia exportada',
+                ),
                 onTap: () => _importDatabase(settingsContext),
               ),
               ListTile(
-                leading: Icon(widget.isDarkMode ? Icons.light_mode_outlined : Icons.dark_mode_outlined),
+                leading: Icon(
+                  widget.isDarkMode
+                      ? Icons.light_mode_outlined
+                      : Icons.dark_mode_outlined,
+                ),
                 title: const Text('Tema de la aplicación'),
-                subtitle: Text(widget.isDarkMode ? 'Modo oscuro' : 'Modo claro'),
+                subtitle: Text(
+                  widget.isDarkMode ? 'Modo oscuro' : 'Modo claro',
+                ),
                 onTap: widget.onToggleTheme,
               ),
               ListTile(
@@ -2402,19 +4761,30 @@ class _MainScreenState extends State<MainScreen> {
                 title: const Text('Categorías y tipos'),
                 subtitle: const Text('Ingresos, gastos, patrimonio y cuentas'),
                 trailing: const Icon(Icons.chevron_right),
-                onTap: () => showModalBottomSheet<void>(
-                  context: settingsContext,
-                  isScrollControlled: true,
-                  useSafeArea: true,
-                  builder: (_) => SizedBox(
-                    height: MediaQuery.of(settingsContext).size.height * .9,
-                    child: _buildCategoriesTab(false),
+                onTap: () => Navigator.of(settingsContext).push(
+                  MaterialPageRoute(
+                    builder: (_) => Scaffold(
+                      appBar: AppBar(
+                        title: const Text('Categorías y tipos'),
+                        actions: [
+                          IconButton(
+                            tooltip: 'Agregar categoría',
+                            onPressed: _showCatDialog,
+                            icon: const Icon(Icons.add),
+                          ),
+                        ],
+                      ),
+                      body: _buildCategoriesTab(false),
+                    ),
                   ),
                 ),
               ),
               const Divider(height: 8),
               ListTile(
-                leading: const Icon(Icons.logout_outlined, color: AppColors.pastelCoral),
+                leading: const Icon(
+                  Icons.logout_outlined,
+                  color: AppColors.pastelCoral,
+                ),
                 title: const Text('Cerrar sesión'),
                 onTap: () {
                   Navigator.pop(settingsContext);
@@ -2434,7 +4804,8 @@ class _MainScreenState extends State<MainScreen> {
       final bytes = await source.readAsBytes();
       final savedPath = await FilePicker.platform.saveFile(
         dialogTitle: 'Guardar copia de la base de datos',
-        fileName: 'finanzas_hogar_${DateFormat('yyyyMMdd_HHmm').format(DateTime.now())}.db',
+        fileName:
+            'finanzas_hogar_${DateFormat('yyyyMMdd_HHmm').format(DateTime.now())}.db',
         bytes: bytes,
       );
       if (!mounted || savedPath == null) return;
@@ -2465,8 +4836,14 @@ class _MainScreenState extends State<MainScreen> {
           'Esta acción reemplazará tus datos locales actuales. Se recomienda exportar una copia antes de continuar.',
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancelar')),
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Cargar copia')),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Cargar copia'),
+          ),
         ],
       ),
     );
@@ -2872,8 +5249,8 @@ class _MainScreenState extends State<MainScreen> {
   // =========================================================================
 
   // SELECTOR AL TOCAR +: ESCANEAR CON IA O REGISTRO MANUAL
-  void _showTxCreationOptionsSelector() {
-    showModalBottomSheet(
+  Future<void> _showTxCreationOptionsSelector() async {
+    final selectedOption = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: Colors.transparent,
       builder: (ctx) => Center(
@@ -2914,10 +5291,7 @@ class _MainScreenState extends State<MainScreen> {
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      _showScanSourceSelector(); // Abre el escáner multi-foto
-                    },
+                    onTap: () => Navigator.pop(ctx, 'scan'),
                   ),
                   const SizedBox(height: 8),
 
@@ -2941,10 +5315,7 @@ class _MainScreenState extends State<MainScreen> {
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      _showTxDialog(); // Abre el formulario en blanco
-                    },
+                    onTap: () => Navigator.pop(ctx, 'manual'),
                   ),
                 ],
               ),
@@ -2953,6 +5324,12 @@ class _MainScreenState extends State<MainScreen> {
         ),
       ),
     );
+    if (!mounted) return;
+    if (selectedOption == 'scan') {
+      _showScanSourceSelector();
+    } else if (selectedOption == 'manual') {
+      await _showTxDialog();
+    }
   }
 
   // 1. DIÁLOGO DE TRANSACCIÓN (GASTO VS INGRESO + DESGLOSE DE PRODUCTOS)
@@ -2972,60 +5349,144 @@ class _MainScreenState extends State<MainScreen> {
 
     var transactionMethods = await LocalDbService.getLocalTransactionMethods();
 
-    String selectedType = prefilledData?['transactionType'] ?? 'EXPENSE';
-    int selectedAcc = accounts.any((a) => a['id'] == prefilledData?['accountId'])
+    final isEditing =
+        prefilledData?['id'] != null && prefilledData?['type'] != null;
+    final linkedReimbursement = isEditing
+        ? await LocalDbService.getLocalPersonalDebtForTransaction(
+            prefilledData!['id'] as int,
+          )
+        : null;
+    final subscriptionId = prefilledData?['subscriptionId'] as int?;
+    final subscriptionDueDate =
+        prefilledData?['subscriptionDueDate'] as String?;
+    final isSubscriptionPayment =
+        subscriptionId != null && subscriptionDueDate != null;
+    String selectedType =
+        prefilledData?['transactionType'] ??
+        prefilledData?['type'] ??
+        'EXPENSE';
+    int selectedAcc =
+        accounts.any((a) => a['id'] == prefilledData?['accountId'])
         ? prefilledData!['accountId'] as int
         : accounts.first['id'];
     int? transferAccountId;
     final initialMethods = transactionMethods
-        .where((m) => m['appliesTo'] == selectedType || m['appliesTo'] == 'BOTH')
+        .where(
+          (m) =>
+              (m['appliesTo'] == selectedType || m['appliesTo'] == 'BOTH') &&
+              (!isSubscriptionPayment ||
+                  m['name'] != 'Transferencia entre mis cuentas'),
+        )
         .toList();
-    var selectedMethod = initialMethods.isNotEmpty
+    var selectedMethod =
+        initialMethods.any(
+          (method) => method['name'] == prefilledData?['transactionMethod'],
+        )
+        ? prefilledData!['transactionMethod'] as String
+        : initialMethods.isNotEmpty
         ? initialMethods.first['name'] as String
         : 'Efectivo';
 
     List<dynamic> filteredCats = allCategories
         .where((c) => c['type'] == selectedType)
         .toList();
-    int? selectedCat = filteredCats.any((c) => c['id'] == prefilledData?['categoryId'])
+    int? selectedCat =
+        filteredCats.any((c) => c['id'] == prefilledData?['categoryId'])
         ? prefilledData!['categoryId'] as int
         : (filteredCats.isNotEmpty ? filteredCats.first['id'] : null);
 
-    bool isHome = false;
+    bool isHome =
+        prefilledData?['isHousehold'] == 1 ||
+        prefilledData?['isHousehold'] == true;
+    var isHouseholdShared =
+        prefilledData?['isHouseholdShared'] == 1 ||
+        prefilledData?['isHouseholdShared'] == true ||
+        (isEditing && isHome && prefilledData?['isHouseholdShared'] == null);
+    var isReimbursement = linkedReimbursement != null;
     final activeMemberId =
         profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
-    String selectedMemberId = activeMemberId;
-    final isCreditCard = () => (accounts.firstWhere(
-          (account) => account['id'] == selectedAcc,
-        )['type'] as String? ?? '').toLowerCase().contains('crédito');
+    final prefilledMemberId = prefilledData?['memberId'] as String?;
+    String selectedMemberId =
+        members.any((member) => member['id'] == prefilledMemberId)
+        ? prefilledMemberId ?? activeMemberId
+        : activeMemberId;
+    final isCreditCard = () =>
+        (accounts.firstWhere((account) => account['id'] == selectedAcc)['type']
+                    as String? ??
+                '')
+            .toLowerCase()
+            .contains('crédito');
     var isInstallmentPurchase = false;
     final installmentTotalCtrl = TextEditingController(text: '1');
     final installmentPaidCtrl = TextEditingController(text: '0');
     final installmentAmountCtrl = TextEditingController();
+    var isInstallmentAmountManuallyEdited = false;
     final selectedShareMemberIds = members
         .map((member) => member['id'] as String)
         .toSet();
     var customSplit = false;
     final customShareAmounts = <String, String>{};
     final amtCtrl = TextEditingController(
-      text: prefilledData?['amount'] is num &&
+      text:
+          prefilledData?['amount'] is num &&
               (prefilledData!['amount'] as num) > 0
           ? (prefilledData['amount'] as num).toStringAsFixed(2)
           : '',
     );
+    final reimbursementPersonCtrl = TextEditingController(
+      text: linkedReimbursement?['creditorName'] as String? ?? '',
+    );
+    final reimbursementAmountCtrl = TextEditingController(
+      text:
+          (linkedReimbursement?['amount'] as num? ??
+                  prefilledData?['accountAmount'] as num? ??
+                  prefilledData?['amount'] as num?)
+              ?.toStringAsFixed(2) ??
+          '',
+    );
+    var isReimbursementAmountManuallyEdited = linkedReimbursement != null;
+    final selectedAccount = accounts.firstWhere(
+      (account) => account['id'] == selectedAcc,
+    );
+    var selectedCurrency =
+        prefilledData?['currency'] as String? ??
+        selectedAccount['currency'] as String? ??
+        'PEN';
+    var exchangeRateSource =
+        prefilledData?['exchangeRateSource'] as String? ?? 'MANUAL';
+    final exchangeRateCtrl = TextEditingController(
+      text: prefilledData?['exchangeRate'] == null
+          ? ''
+          : '${prefilledData!['exchangeRate']}',
+    );
+    double? dailyUsdToPen;
+    DateTime? dailyRateDate;
+    String? dailyRateProvider;
+    DateTime? dailyRateEffectiveDate;
+    var dailyRateRequestId = 0;
+    var selectedDate =
+        DateTime.tryParse(prefilledData?['date'] as String? ?? '') ??
+        DateTime.now();
     final descCtrl = TextEditingController(
       text: prefilledData?['description'] ?? '',
     );
     final storeCtrl = TextEditingController(
       text: prefilledData?['storeName'] ?? '',
     );
-    final addressCtrl = TextEditingController();
+    final addressCtrl = TextEditingController(
+      text: prefilledData?['locationAddress'] as String? ?? '',
+    );
     SelectedLocation? selectedLocation;
     final pendingAttachments = <LocalAttachmentFile>[];
 
     List<Map<String, dynamic>> items = [];
-    if (prefilledData?['items'] != null) {
-      for (var it in (prefilledData!['items'] as List<dynamic>)) {
+    final prefilledItems =
+        prefilledData?['items'] ??
+        (prefilledData?['itemsJson'] is String
+            ? jsonDecode(prefilledData!['itemsJson'] as String)
+            : null);
+    if (prefilledItems is List) {
+      for (var it in prefilledItems) {
         items.add({
           'productName': it['productName'] ?? '',
           'quantity': (it['quantity'] as num?)?.toDouble() ?? 1.0,
@@ -3056,6 +5517,172 @@ class _MainScreenState extends State<MainScreen> {
               child: StatefulBuilder(
                 builder: (ctx, setM) {
                   final isExpense = selectedType == 'EXPENSE';
+                  final selectedAccount = accounts.firstWhere(
+                    (account) => account['id'] == selectedAcc,
+                  );
+                  final accountCurrency =
+                      selectedAccount['currency'] as String? ?? 'PEN';
+                  final isAccountTransfer =
+                      selectedMethod == 'Transferencia entre mis cuentas';
+                  final transferDestinationAccount =
+                      isAccountTransfer &&
+                          transferAccountId != null &&
+                          transferAccountId != selectedAcc
+                      ? accounts.cast<Map<String, dynamic>>().firstWhere(
+                          (account) => account['id'] == transferAccountId,
+                          orElse: () => <String, dynamic>{},
+                        )
+                      : null;
+                  final transferDestinationCurrency =
+                      transferDestinationAccount == null ||
+                          transferDestinationAccount.isEmpty
+                      ? null
+                      : transferDestinationAccount['currency'] as String? ??
+                            'PEN';
+                  final allowsMultipleCurrencies =
+                      selectedAccount['multiCurrency'] == 1 ||
+                      selectedAccount['multiCurrency'] == true;
+                  final hasCurrencyConversion =
+                      selectedCurrency != accountCurrency;
+                  final hasTransferCurrencyConversion =
+                      isAccountTransfer &&
+                      transferDestinationCurrency != null &&
+                      transferDestinationCurrency != selectedCurrency;
+                  final conversionAccountCurrency = hasCurrencyConversion
+                      ? accountCurrency
+                      : hasTransferCurrencyConversion
+                      ? transferDestinationCurrency
+                      : accountCurrency;
+                  final showsExchangeRate =
+                      hasCurrencyConversion || hasTransferCurrencyConversion;
+                  final supportsDailyRate =
+                      (selectedCurrency == 'USD' &&
+                          conversionAccountCurrency == 'PEN') ||
+                      (selectedCurrency == 'PEN' &&
+                          conversionAccountCurrency == 'USD');
+
+                  void prefillReimbursementAmount() {
+                    if (isReimbursementAmountManuallyEdited) return;
+                    final expenseAmount = double.tryParse(
+                      amtCtrl.text.replaceAll(',', '.'),
+                    );
+                    if (expenseAmount == null ||
+                        !expenseAmount.isFinite ||
+                        expenseAmount <= 0) {
+                      return;
+                    }
+                    var accountAmount = expenseAmount;
+                    final currentAccountCurrency =
+                        accounts.firstWhere(
+                              (account) => account['id'] == selectedAcc,
+                            )['currency']
+                            as String? ??
+                        'PEN';
+                    if (selectedCurrency != currentAccountCurrency) {
+                      final rate = double.tryParse(
+                        exchangeRateCtrl.text.replaceAll(',', '.'),
+                      );
+                      if (rate == null || !rate.isFinite || rate <= 0) return;
+                      accountAmount *= rate;
+                    }
+                    reimbursementAmountCtrl.text = accountAmount
+                        .toStringAsFixed(2);
+                  }
+
+                  void updateInstallmentEstimate() {
+                    if (!isInstallmentPurchase ||
+                        isInstallmentAmountManuallyEdited) {
+                      return;
+                    }
+                    final principal =
+                        double.tryParse(amtCtrl.text.replaceAll(',', '.')) ?? 0;
+                    final installmentCount =
+                        int.tryParse(installmentTotalCtrl.text) ?? 0;
+                    final account = accounts.firstWhere(
+                      (item) => item['id'] == selectedAcc,
+                    );
+                    final annualTea = (account['installmentTea'] as num? ?? 0)
+                        .toDouble();
+                    if (!principal.isFinite ||
+                        principal <= 0 ||
+                        installmentCount <= 0 ||
+                        !annualTea.isFinite ||
+                        annualTea < 0) {
+                      installmentAmountCtrl.clear();
+                      return;
+                    }
+                    installmentAmountCtrl.text =
+                        CardInstallmentCalculator.estimateFixedInstallment(
+                          principal: principal,
+                          installments: installmentCount,
+                          annualTeaPercent: annualTea,
+                        ).toStringAsFixed(2);
+                  }
+
+                  bool isSameDay(DateTime first, DateTime second) =>
+                      first.year == second.year &&
+                      first.month == second.month &&
+                      first.day == second.day;
+
+                  Future<double?> loadDailyRate(DateTime date) async {
+                    final requestId = ++dailyRateRequestId;
+                    bool isCurrentRequest() =>
+                        requestId == dailyRateRequestId &&
+                        exchangeRateSource == 'DAILY' &&
+                        isSameDay(selectedDate, date);
+
+                    try {
+                      final quote = await ExchangeRateService.getUsdToPenQuote(
+                        date: date,
+                      );
+                      if (!ctx.mounted || !isCurrentRequest()) return null;
+                      setM(() {
+                        dailyUsdToPen = quote.usdToPen;
+                        dailyRateDate = date;
+                        dailyRateProvider = quote.provider;
+                        dailyRateEffectiveDate = quote.date;
+                        exchangeRateCtrl.text =
+                            (selectedCurrency == 'USD' &&
+                                        conversionAccountCurrency == 'PEN'
+                                    ? quote.usdToPen
+                                    : 1 / quote.usdToPen)
+                                .toStringAsFixed(4);
+                        prefillReimbursementAmount();
+                      });
+                      if (quote.provider != 'BCRP' ||
+                          !isSameDay(date, quote.date)) {
+                        final message = 'Fuente: ${quote.provider}. ';
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              '$message'
+                              '${isSameDay(date, quote.date) ? '' : 'No hay cambio publicado para ${DateFormat('dd/MM/yyyy', 'es_PE').format(date)}. '}'
+                              'Cotización efectiva: ${DateFormat('dd/MM/yyyy', 'es_PE').format(quote.date)}.',
+                            ),
+                          ),
+                        );
+                      }
+                      return quote.usdToPen;
+                    } catch (error) {
+                      if (!ctx.mounted || !isCurrentRequest()) return null;
+                      setM(() {
+                        exchangeRateSource = 'MANUAL';
+                        dailyUsdToPen = null;
+                        dailyRateDate = null;
+                        dailyRateProvider = null;
+                        dailyRateEffectiveDate = null;
+                        exchangeRateCtrl.clear();
+                      });
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            'No se pudo obtener el cambio para ${DateFormat('dd/MM/yyyy', 'es_PE').format(date)}: $error. Ingresa el cambio manualmente.',
+                          ),
+                        ),
+                      );
+                      return null;
+                    }
+                  }
 
                   double calculateItemsTotal() {
                     return items.fold(
@@ -3070,78 +5697,245 @@ class _MainScreenState extends State<MainScreen> {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Center(
-                          child: SegmentedButton<String>(
-                            segments: const [
-                              ButtonSegment(
-                                value: 'EXPENSE',
-                                label: Text('Gasto (-)'),
-                                icon: Icon(
-                                  Icons.arrow_upward,
-                                  color: AppColors.pastelCoral,
-                                  size: 18,
-                                ),
+                        if (isSubscriptionPayment)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Text(
+                              'Pago de suscripción • Vencimiento ${DateFormat('dd/MM/yyyy').format(DateTime.parse(subscriptionDueDate))}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                color: AppColors.pastelSage,
                               ),
-                              ButtonSegment(
-                                value: 'INCOME',
-                                label: Text('Ingreso (+)'),
-                                icon: Icon(
-                                  Icons.arrow_downward,
-                                  color: AppColors.pastelMint,
-                                  size: 18,
+                            ),
+                          )
+                        else
+                          Center(
+                            child: SegmentedButton<String>(
+                              segments: const [
+                                ButtonSegment(
+                                  value: 'EXPENSE',
+                                  label: Text('Gasto (-)'),
+                                  icon: Icon(
+                                    Icons.arrow_upward,
+                                    color: AppColors.pastelCoral,
+                                    size: 18,
+                                  ),
                                 ),
-                              ),
-                            ],
-                            selected: {selectedType},
-                            onSelectionChanged: (s) {
-                              setM(() {
-                                selectedType = s.first;
-                                final compatibleMethods = transactionMethods.where((m) => m['appliesTo'] == selectedType || m['appliesTo'] == 'BOTH').toList();
-                                if (!compatibleMethods.any((m) => m['name'] == selectedMethod)) {
-                                  selectedMethod = compatibleMethods.isNotEmpty ? compatibleMethods.first['name'] as String : 'Efectivo';
-                                }
-                                filteredCats = allCategories
-                                    .where((c) => c['type'] == selectedType)
-                                    .toList();
-                                selectedCat = filteredCats.isNotEmpty
-                                    ? filteredCats.first['id']
-                                    : null;
-                                if (!isExpense) items.clear();
-                              });
-                            },
+                                ButtonSegment(
+                                  value: 'INCOME',
+                                  label: Text('Ingreso (+)'),
+                                  icon: Icon(
+                                    Icons.arrow_downward,
+                                    color: AppColors.pastelMint,
+                                    size: 18,
+                                  ),
+                                ),
+                              ],
+                              selected: {selectedType},
+                              onSelectionChanged: (s) {
+                                setM(() {
+                                  selectedType = s.first;
+                                  final compatibleMethods = transactionMethods
+                                      .where(
+                                        (m) =>
+                                            m['appliesTo'] == selectedType ||
+                                            m['appliesTo'] == 'BOTH',
+                                      )
+                                      .toList();
+                                  if (!compatibleMethods.any(
+                                    (m) => m['name'] == selectedMethod,
+                                  )) {
+                                    selectedMethod =
+                                        compatibleMethods.isNotEmpty
+                                        ? compatibleMethods.first['name']
+                                              as String
+                                        : 'Efectivo';
+                                  }
+                                  filteredCats = allCategories
+                                      .where((c) => c['type'] == selectedType)
+                                      .toList();
+                                  selectedCat = filteredCats.isNotEmpty
+                                      ? filteredCats.first['id']
+                                      : null;
+                                  if (!isExpense) items.clear();
+                                });
+                              },
+                            ),
                           ),
-                        ),
                         const SizedBox(height: 16),
 
-                        Row(children: [
-                          Expanded(child: DropdownButtonFormField<String>(
-                            value: selectedMethod,
-                            decoration: const InputDecoration(labelText: 'Medio / tipo de transacción', prefixIcon: Icon(Icons.payments_outlined)),
-                            items: transactionMethods.where((m) => m['appliesTo'] == selectedType || m['appliesTo'] == 'BOTH').map((m) => DropdownMenuItem<String>(value: m['name'] as String, child: Text(m['name'] as String))).toList(),
-                            onChanged: (v) => setM(() { selectedMethod = v ?? selectedMethod; if (selectedMethod != 'Transferencia entre mis cuentas') transferAccountId = null; }),
-                          )),
-                          IconButton(tooltip: 'Agregar tipo', icon: const Icon(Icons.add_circle_outline), onPressed: () async {
-                            final nameCtrl = TextEditingController();
-                            final added = await showDialog<bool>(context: ctx, builder: (dialogCtx) => AlertDialog(title: const Text('Nuevo tipo de transacción'), content: TextField(controller: nameCtrl, autofocus: true, decoration: const InputDecoration(labelText: 'Nombre')), actions: [TextButton(onPressed: () => Navigator.pop(dialogCtx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(dialogCtx, nameCtrl.text.trim().isNotEmpty), child: const Text('Agregar'))]));
-                            if (added == true) {
-                              await LocalDbService.insertLocalTransactionMethod(name: nameCtrl.text, appliesTo: 'BOTH');
-                              final refreshed = await LocalDbService.getLocalTransactionMethods();
-                              setM(() { transactionMethods = refreshed; selectedMethod = nameCtrl.text.trim(); });
-                            }
-                          }),
-                        ]),
-                        if (selectedMethod == 'Transferencia entre mis cuentas') ...[
+                        Row(
+                          children: [
+                            Expanded(
+                              child: DropdownButtonFormField<String>(
+                                value: selectedMethod,
+                                decoration: const InputDecoration(
+                                  labelText: 'Medio / tipo de transacción',
+                                  prefixIcon: Icon(Icons.payments_outlined),
+                                ),
+                                items: transactionMethods
+                                    .where(
+                                      (m) =>
+                                          (m['appliesTo'] == selectedType ||
+                                              m['appliesTo'] == 'BOTH') &&
+                                          (!isSubscriptionPayment ||
+                                              m['name'] !=
+                                                  'Transferencia entre mis cuentas'),
+                                    )
+                                    .map(
+                                      (m) => DropdownMenuItem<String>(
+                                        value: m['name'] as String,
+                                        child: Text(m['name'] as String),
+                                      ),
+                                    )
+                                    .toList(),
+                                onChanged: (v) => setM(() {
+                                  selectedMethod = v ?? selectedMethod;
+                                  if (selectedMethod !=
+                                      'Transferencia entre mis cuentas')
+                                    transferAccountId = null;
+                                }),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Agregar tipo',
+                              icon: const Icon(Icons.add_circle_outline),
+                              onPressed: () async {
+                                final nameCtrl = TextEditingController();
+                                final added = await showDialog<bool>(
+                                  context: ctx,
+                                  builder: (dialogCtx) => AlertDialog(
+                                    title: const Text(
+                                      'Nuevo tipo de transacción',
+                                    ),
+                                    content: TextField(
+                                      controller: nameCtrl,
+                                      autofocus: true,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Nombre',
+                                      ),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.pop(dialogCtx, false),
+                                        child: const Text('Cancelar'),
+                                      ),
+                                      FilledButton(
+                                        onPressed: () => Navigator.pop(
+                                          dialogCtx,
+                                          nameCtrl.text.trim().isNotEmpty,
+                                        ),
+                                        child: const Text('Agregar'),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                if (added == true) {
+                                  try {
+                                    await LocalDbService.insertLocalTransactionMethod(
+                                      name: nameCtrl.text,
+                                      appliesTo: 'BOTH',
+                                    );
+                                    final refreshed =
+                                        await LocalDbService.getLocalTransactionMethods();
+                                    setM(() {
+                                      transactionMethods = refreshed;
+                                      selectedMethod = nameCtrl.text.trim();
+                                    });
+                                  } on StateError catch (error) {
+                                    if (!ctx.mounted) return;
+                                    ScaffoldMessenger.of(ctx).showSnackBar(
+                                      SnackBar(
+                                        content: Text(error.message.toString()),
+                                      ),
+                                    );
+                                  }
+                                }
+                              },
+                            ),
+                          ],
+                        ),
+                        if (selectedMethod ==
+                            'Transferencia entre mis cuentas') ...[
                           const SizedBox(height: 10),
                           DropdownButtonFormField<int>(
                             value: transferAccountId,
-                            decoration: const InputDecoration(labelText: 'Cuenta de destino', prefixIcon: Icon(Icons.account_balance_outlined)),
-                            items: accounts.where((a) => a['id'] != selectedAcc).map((a) => DropdownMenuItem<int>(value: a['id'] as int, child: Text(a['name'] as String))).toList(),
-                            onChanged: (v) => setM(() => transferAccountId = v),
+                            decoration: const InputDecoration(
+                              labelText: 'Cuenta de destino',
+                              prefixIcon: Icon(Icons.account_balance_outlined),
+                            ),
+                            items: accounts
+                                .where((a) => a['id'] != selectedAcc)
+                                .map(
+                                  (a) => DropdownMenuItem<int>(
+                                    value: a['id'] as int,
+                                    child: Text(a['name'] as String),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (v) => setM(() {
+                              transferAccountId = v;
+                              if (selectedCurrency == accountCurrency) {
+                                exchangeRateCtrl.clear();
+                                exchangeRateSource = 'MANUAL';
+                                dailyUsdToPen = null;
+                                dailyRateDate = null;
+                                dailyRateProvider = null;
+                                dailyRateEffectiveDate = null;
+                              }
+                            }),
                           ),
                         ],
 
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.calendar_today_outlined),
+                          title: const Text('Fecha del movimiento'),
+                          subtitle: Text(
+                            DateFormat(
+                              'dd/MM/yyyy',
+                              'es_PE',
+                            ).format(selectedDate),
+                          ),
+                          trailing: const Icon(Icons.edit_calendar_outlined),
+                          onTap: () async {
+                            final date = await showDatePicker(
+                              context: ctx,
+                              initialDate: selectedDate,
+                              firstDate: DateTime(2000),
+                              lastDate: DateTime.now(),
+                            );
+                            if (date != null) {
+                              dailyRateRequestId++;
+                              final shouldLoadDailyRate =
+                                  exchangeRateSource == 'DAILY';
+                              setM(() {
+                                selectedDate = date;
+                                if (shouldLoadDailyRate) {
+                                  dailyUsdToPen = null;
+                                  dailyRateDate = null;
+                                  dailyRateProvider = null;
+                                  dailyRateEffectiveDate = null;
+                                  exchangeRateCtrl.clear();
+                                }
+                              });
+                              if (shouldLoadDailyRate) {
+                                await loadDailyRate(date);
+                              }
+                            }
+                          },
+                        ),
                         TextField(
                           controller: amtCtrl,
+                          readOnly: isEditing,
+                          onChanged: (_) {
+                            setM(() {});
+                            updateInstallmentEstimate();
+                            if (isReimbursement) {
+                              prefillReimbursementAmount();
+                            }
+                          },
                           keyboardType: const TextInputType.numberWithOptions(
                             decimal: true,
                           ),
@@ -3150,7 +5944,9 @@ class _MainScreenState extends State<MainScreen> {
                             fontWeight: FontWeight.bold,
                           ),
                           decoration: InputDecoration(
-                            labelText: isExpense
+                            labelText: isEditing
+                                ? 'Monto registrado (no editable)'
+                                : isExpense
                                 ? 'Monto Total del Gasto'
                                 : 'Monto Recibido',
                             prefixIcon: const Icon(Icons.attach_money),
@@ -3175,27 +5971,284 @@ class _MainScreenState extends State<MainScreen> {
                                 ),
                               )
                               .toList(),
-                          onChanged: (v) => setM(() {
-                            selectedAcc = v!;
-                            if (!isCreditCard()) isInstallmentPurchase = false;
-                          }),
+                          onChanged: (v) {
+                            if (v == null) return;
+                            setM(() {
+                              selectedAcc = v;
+                              dailyRateRequestId++;
+                              exchangeRateCtrl.clear();
+                              exchangeRateSource = 'MANUAL';
+                              dailyUsdToPen = null;
+                              dailyRateDate = null;
+                              dailyRateProvider = null;
+                              dailyRateEffectiveDate = null;
+                              final account = accounts.firstWhere(
+                                (item) => item['id'] == v,
+                              );
+                              final supportsMultiple =
+                                  account['multiCurrency'] == 1 ||
+                                  account['multiCurrency'] == true;
+                              if (!supportsMultiple) {
+                                selectedCurrency =
+                                    account['currency'] as String? ?? 'PEN';
+                              }
+                              if (!isCreditCard()) {
+                                isInstallmentPurchase = false;
+                              }
+                              updateInstallmentEstimate();
+                            });
+                            if (isReimbursement) {
+                              prefillReimbursementAmount();
+                            }
+                          },
                         ),
+                        const SizedBox(height: 8),
+                        if (allowsMultipleCurrencies)
+                          DropdownButtonFormField<String>(
+                            value: selectedCurrency,
+                            decoration: const InputDecoration(
+                              labelText: 'Moneda del movimiento',
+                              prefixIcon: Icon(Icons.currency_exchange),
+                            ),
+                            items: const [
+                              DropdownMenuItem(
+                                value: 'PEN',
+                                child: Text('Soles (PEN - S/)'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'USD',
+                                child: Text('Dólares (USD - \$)'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'EUR',
+                                child: Text('Euros (EUR - €)'),
+                              ),
+                            ],
+                            onChanged: (value) {
+                              setM(() {
+                                dailyRateRequestId++;
+                                selectedCurrency = value ?? accountCurrency;
+                                exchangeRateCtrl.clear();
+                                exchangeRateSource = 'MANUAL';
+                                dailyUsdToPen = null;
+                                dailyRateDate = null;
+                                dailyRateProvider = null;
+                                dailyRateEffectiveDate = null;
+                              });
+                              if (isReimbursement) {
+                                prefillReimbursementAmount();
+                              }
+                            },
+                          )
+                        else
+                          InputDecorator(
+                            decoration: const InputDecoration(
+                              labelText: 'Moneda del movimiento',
+                              prefixIcon: Icon(Icons.currency_exchange),
+                            ),
+                            child: Text(accountCurrency),
+                          ),
+                        if (showsExchangeRate) ...[
+                          const SizedBox(height: 8),
+                          Card(
+                            color: AppColors.pastelSky.withOpacity(0.08),
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Conversión del movimiento a $conversionAccountCurrency',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  if (supportsDailyRate)
+                                    SegmentedButton<String>(
+                                      segments: const [
+                                        ButtonSegment(
+                                          value: 'DAILY',
+                                          label: Text('Cambio del día'),
+                                          icon: Icon(Icons.cloud_sync_outlined),
+                                        ),
+                                        ButtonSegment(
+                                          value: 'MANUAL',
+                                          label: Text('Manual'),
+                                          icon: Icon(Icons.edit_outlined),
+                                        ),
+                                      ],
+                                      selected: {exchangeRateSource},
+                                      onSelectionChanged: (value) async {
+                                        final source = value.first;
+                                        if (source == 'MANUAL') {
+                                          dailyRateRequestId++;
+                                        }
+                                        setM(() {
+                                          exchangeRateSource = source;
+                                          if (source == 'MANUAL') {
+                                            dailyUsdToPen = null;
+                                            dailyRateDate = null;
+                                            dailyRateProvider = null;
+                                            dailyRateEffectiveDate = null;
+                                          }
+                                        });
+                                        if (source == 'DAILY') {
+                                          await loadDailyRate(selectedDate);
+                                        }
+                                      },
+                                    ),
+                                  if (!supportsDailyRate)
+                                    const Text(
+                                      'Para esta moneda, ingresa el cambio manualmente.',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.grey,
+                                      ),
+                                    ),
+                                  const SizedBox(height: 8),
+                                  TextField(
+                                    controller: exchangeRateCtrl,
+                                    onChanged: (_) {
+                                      setM(() {});
+                                      if (isReimbursement) {
+                                        prefillReimbursementAmount();
+                                      }
+                                    },
+                                    readOnly:
+                                        exchangeRateSource == 'DAILY' &&
+                                        dailyUsdToPen != null,
+                                    keyboardType:
+                                        const TextInputType.numberWithOptions(
+                                          decimal: true,
+                                        ),
+                                    decoration: InputDecoration(
+                                      labelText:
+                                          '1 $selectedCurrency = ? $conversionAccountCurrency',
+                                      suffixIcon:
+                                          supportsDailyRate &&
+                                              exchangeRateSource == 'DAILY'
+                                          ? IconButton(
+                                              tooltip:
+                                                  'Actualizar tipo de cambio',
+                                              onPressed: () =>
+                                                  loadDailyRate(selectedDate),
+                                              icon: const Icon(Icons.refresh),
+                                            )
+                                          : null,
+                                    ),
+                                  ),
+                                  if (isAccountTransfer &&
+                                      transferDestinationCurrency != null) ...[
+                                    const SizedBox(height: 8),
+                                    Builder(
+                                      builder: (context) {
+                                        final amount = double.tryParse(
+                                          amtCtrl.text.replaceAll(',', '.'),
+                                        );
+                                        final manualRate = double.tryParse(
+                                          exchangeRateCtrl.text.replaceAll(
+                                            ',',
+                                            '.',
+                                          ),
+                                        );
+                                        double? usdToPenRate;
+                                        if (exchangeRateSource == 'DAILY') {
+                                          usdToPenRate = dailyUsdToPen;
+                                        } else if (manualRate != null &&
+                                            manualRate.isFinite &&
+                                            manualRate > 0) {
+                                          if (selectedCurrency == 'USD' &&
+                                              conversionAccountCurrency ==
+                                                  'PEN') {
+                                            usdToPenRate = manualRate;
+                                          } else if (selectedCurrency ==
+                                                  'PEN' &&
+                                              conversionAccountCurrency ==
+                                                  'USD') {
+                                            final reciprocal = 1 / manualRate;
+                                            if (reciprocal.isFinite) {
+                                              usdToPenRate = reciprocal;
+                                            }
+                                          }
+                                        }
+                                        double? sourceAmount;
+                                        double? destinationAmount;
+                                        if (amount != null &&
+                                            amount.isFinite &&
+                                            amount > 0) {
+                                          if (selectedCurrency ==
+                                              accountCurrency) {
+                                            sourceAmount = amount;
+                                          } else if (usdToPenRate != null) {
+                                            sourceAmount =
+                                                ExchangeRateService.convert(
+                                                  amount: amount,
+                                                  from: selectedCurrency,
+                                                  to: accountCurrency,
+                                                  usdToPen: usdToPenRate,
+                                                );
+                                          }
+                                          if (transferDestinationCurrency ==
+                                              selectedCurrency) {
+                                            destinationAmount = amount;
+                                          } else if (usdToPenRate != null) {
+                                            destinationAmount =
+                                                ExchangeRateService.convert(
+                                                  amount: amount,
+                                                  from: selectedCurrency,
+                                                  to: transferDestinationCurrency,
+                                                  usdToPen: usdToPenRate,
+                                                );
+                                          }
+                                        }
+                                        return Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              sourceAmount == null
+                                                  ? 'Ingresa un monto y tipo de cambio válido para calcular el descuento.'
+                                                  : 'Se descontará de la cuenta de origen: ${_format(sourceAmount, accountCurrency)}',
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 4),
+                                            Text(
+                                              destinationAmount == null
+                                                  ? 'Ingresa un tipo de cambio válido para ver cuánto se acreditará.'
+                                                  : 'Se acreditará en la cuenta de destino: ${_format(destinationAmount, transferDestinationCurrency)}',
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ],
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 10),
 
-                        if (isExpense && isCreditCard()) ...[
+                        if (isExpense && isCreditCard() && !isEditing) ...[
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
-                            title: const Text('Compra en cuotas', style: TextStyle(fontWeight: FontWeight.w600)),
-                            subtitle: const Text('Registra el gasto total y controla los abonos mensuales de la tarjeta.'),
+                            title: const Text(
+                              'Compra en cuotas',
+                              style: TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            subtitle: const Text(
+                              'Registra el gasto total y controla los abonos mensuales de la tarjeta.',
+                            ),
                             value: isInstallmentPurchase,
                             onChanged: (value) => setM(() {
                               isInstallmentPurchase = value;
-                              if (value && installmentAmountCtrl.text.isEmpty) {
-                                final total = int.tryParse(installmentTotalCtrl.text) ?? 1;
-                                final amount = double.tryParse(amtCtrl.text) ?? 0;
-                                final rate = (accounts.firstWhere((item) => item['id'] == selectedAcc)['installmentInterestRate'] as num? ?? 0).toDouble();
-                                installmentAmountCtrl.text = total > 0 ? ((amount * (1 + rate / 100)) / total).toStringAsFixed(2) : '';
-                              }
+                              updateInstallmentEstimate();
                             }),
                           ),
                           if (isInstallmentPurchase)
@@ -3207,22 +6260,65 @@ class _MainScreenState extends State<MainScreen> {
                                   children: [
                                     const Align(
                                       alignment: Alignment.centerLeft,
-                                      child: Text('Plan de cuotas', style: TextStyle(fontWeight: FontWeight.bold)),
+                                      child: Text(
+                                        'Plan de cuotas',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
                                     ),
                                     const SizedBox(height: 8),
                                     Row(
                                       children: [
-                                        Expanded(child: TextField(controller: installmentTotalCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Cuotas totales'))),
+                                        Expanded(
+                                          child: TextField(
+                                            controller: installmentTotalCtrl,
+                                            keyboardType: TextInputType.number,
+                                            onChanged: (_) =>
+                                                updateInstallmentEstimate(),
+                                            decoration: const InputDecoration(
+                                              labelText: 'Cuotas totales',
+                                            ),
+                                          ),
+                                        ),
                                         const SizedBox(width: 8),
-                                        Expanded(child: TextField(controller: installmentPaidCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Ya pagadas'))),
+                                        Expanded(
+                                          child: TextField(
+                                            controller: installmentPaidCtrl,
+                                            keyboardType: TextInputType.number,
+                                            decoration: const InputDecoration(
+                                              labelText: 'Ya pagadas',
+                                            ),
+                                          ),
+                                        ),
                                         const SizedBox(width: 8),
-                                        Expanded(child: TextField(controller: installmentAmountCtrl, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Cuota aprox.'))),
+                                        Expanded(
+                                          child: TextField(
+                                            controller: installmentAmountCtrl,
+                                            keyboardType:
+                                                const TextInputType.numberWithOptions(
+                                                  decimal: true,
+                                                ),
+                                            onChanged: (_) =>
+                                                isInstallmentAmountManuallyEdited =
+                                                    true,
+                                            decoration: const InputDecoration(
+                                              labelText: 'Cuota aprox.',
+                                            ),
+                                          ),
+                                        ),
                                       ],
                                     ),
                                     const SizedBox(height: 6),
                                     const Align(
                                       alignment: Alignment.centerLeft,
-                                      child: Text('Puedes registrar una deuda ya iniciada: las cuotas pagadas se reflejarán como abonos históricos.', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                                      child: Text(
+                                        'Puedes registrar una deuda ya iniciada: las cuotas pagadas se reflejarán como abonos históricos.',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: Colors.grey,
+                                        ),
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -3251,7 +6347,7 @@ class _MainScreenState extends State<MainScreen> {
                         ),
                         const SizedBox(height: 10),
 
-                        if (isExpense) ...[
+                        if (isExpense && !isEditing) ...[
                           TextField(
                             controller: storeCtrl,
                             decoration: const InputDecoration(
@@ -3261,30 +6357,46 @@ class _MainScreenState extends State<MainScreen> {
                             ),
                           ),
                           const SizedBox(height: 10),
-                          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                            Expanded(child: TextField(
-                              controller: addressCtrl,
-                              decoration: InputDecoration(
-                                labelText: 'Lugar / Dirección (Opcional)',
-                                prefixIcon: Icon(Icons.location_on_outlined),
-                                hintText: 'Ej: San Isidro, Av. Las Begonias',
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: addressCtrl,
+                                  decoration: InputDecoration(
+                                    labelText: 'Lugar / Dirección (Opcional)',
+                                    prefixIcon: Icon(
+                                      Icons.location_on_outlined,
+                                    ),
+                                    hintText:
+                                        'Ej: San Isidro, Av. Las Begonias',
+                                  ),
+                                ),
                               ),
-                            )),
-                            const SizedBox(width: 8),
-                            IconButton.filledTonal(
-                              tooltip: 'Seleccionar en mapa',
-                              icon: const Icon(Icons.map_outlined),
-                              onPressed: () async {
-                                final picked = await Navigator.of(ctx).push<SelectedLocation>(MaterialPageRoute(builder: (_) => LocationPickerScreen(initialLocation: selectedLocation)));
-                                if (picked == null) return;
-                                setM(() {
-                                  selectedLocation = picked;
-                                  addressCtrl.text = picked.address;
-                                  if (storeCtrl.text.trim().isEmpty) storeCtrl.text = picked.name;
-                                });
-                              },
-                            ),
-                          ]),
+                              const SizedBox(width: 8),
+                              IconButton.filledTonal(
+                                tooltip: 'Seleccionar en mapa',
+                                icon: const Icon(Icons.map_outlined),
+                                onPressed: () async {
+                                  final picked = await Navigator.of(ctx)
+                                      .push<SelectedLocation>(
+                                        MaterialPageRoute(
+                                          builder: (_) => LocationPickerScreen(
+                                            initialLocation: selectedLocation,
+                                          ),
+                                        ),
+                                      );
+                                  if (picked == null) return;
+                                  setM(() {
+                                    selectedLocation = picked;
+                                    addressCtrl.text = picked.address;
+                                    if (storeCtrl.text.trim().isEmpty)
+                                      storeCtrl.text = picked.name;
+                                  });
+                                },
+                              ),
+                            ],
+                          ),
                           const SizedBox(height: 10),
                         ] else ...[
                           TextField(
@@ -3310,31 +6422,50 @@ class _MainScreenState extends State<MainScreen> {
                         StatefulBuilder(
                           builder: (context, setAttachmentState) => OutlinedButton.icon(
                             onPressed: () async {
-                              final selected = await showModalBottomSheet<List<LocalAttachmentFile>>(
-                                context: context,
-                                builder: (sheetCtx) => SafeArea(
-                                  child: Wrap(children: [
-                                    ListTile(
-                                      leading: const Icon(Icons.camera_alt_outlined),
-                                      title: const Text('Tomar foto'),
-                                      onTap: () async => Navigator.pop(sheetCtx, await AttachmentService.takePhoto()),
+                              final selected =
+                                  await showModalBottomSheet<
+                                    List<LocalAttachmentFile>
+                                  >(
+                                    context: context,
+                                    builder: (sheetCtx) => SafeArea(
+                                      child: Wrap(
+                                        children: [
+                                          ListTile(
+                                            leading: const Icon(
+                                              Icons.camera_alt_outlined,
+                                            ),
+                                            title: const Text('Tomar foto'),
+                                            onTap: () async => Navigator.pop(
+                                              sheetCtx,
+                                              await AttachmentService.takePhoto(),
+                                            ),
+                                          ),
+                                          ListTile(
+                                            leading: const Icon(
+                                              Icons.upload_file_outlined,
+                                            ),
+                                            title: const Text(
+                                              'Elegir foto o documento',
+                                            ),
+                                            onTap: () async => Navigator.pop(
+                                              sheetCtx,
+                                              await AttachmentService.pickFiles(),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
-                                    ListTile(
-                                      leading: const Icon(Icons.upload_file_outlined),
-                                      title: const Text('Elegir foto o documento'),
-                                      onTap: () async => Navigator.pop(sheetCtx, await AttachmentService.pickFiles()),
-                                    ),
-                                  ]),
-                                ),
-                              );
+                                  );
                               if (selected == null) return;
                               pendingAttachments.addAll(selected);
                               setAttachmentState(() {});
                             },
                             icon: const Icon(Icons.attach_file),
-                            label: Text(pendingAttachments.isEmpty
-                                ? 'Adjuntar foto o documento'
-                                : '${pendingAttachments.length} archivo(s) seleccionado(s)'),
+                            label: Text(
+                              pendingAttachments.isEmpty
+                                  ? 'Adjuntar foto o documento'
+                                  : '${pendingAttachments.length} archivo(s) seleccionado(s)',
+                            ),
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -3343,19 +6474,148 @@ class _MainScreenState extends State<MainScreen> {
                           contentPadding: EdgeInsets.zero,
                           title: Text(
                             isExpense
-                                ? '🏠 Compartir como Gasto del Hogar'
+                                ? '🏠 Gasto del Hogar'
                                 : '🏠 Aporte al Fondo Común de la Casa',
                             style: const TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.bold,
                             ),
                           ),
+                          subtitle: isExpense
+                              ? const Text(
+                                  'La división entre miembros se configura por separado.',
+                                  style: TextStyle(fontSize: 12),
+                                )
+                              : null,
                           value: isHome,
-                          activeColor: isExpense
+                          activeThumbColor: isExpense
                               ? AppColors.pastelCoral
                               : AppColors.pastelMint,
-                          onChanged: (v) => setM(() => isHome = v),
+                          onChanged: (v) {
+                            if (v && isReimbursement) {
+                              final paid =
+                                  (linkedReimbursement?['paidAmount'] as num?)
+                                      ?.toDouble() ??
+                                  0;
+                              if (paid > 0) {
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Este reembolso ya tiene pagos registrados y no se puede convertir en gasto del hogar.',
+                                    ),
+                                  ),
+                                );
+                                return;
+                              }
+                            }
+                            setM(() {
+                              if (v && isReimbursement) {
+                                isReimbursement = false;
+                              }
+                              isHome = v;
+                              if (!v) isHouseholdShared = false;
+                            });
+                          },
                         ),
+                        if (isHome && isExpense)
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text(
+                              'Dividir este gasto entre miembros',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            subtitle: const Text(
+                              'Si lo asumes tú, déjalo apagado. Si fue común, inclúyelo en el balance del hogar.',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                            value: isHouseholdShared,
+                            activeThumbColor: AppColors.pastelLavender,
+                            onChanged: (value) =>
+                                setM(() => isHouseholdShared = value),
+                          ),
+                        if (isExpense) ...[
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text(
+                              '💸 Alguien me debe (reembolso)',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            subtitle: const Text(
+                              'Registra por separado quién te devolverá este gasto.',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                            value: isReimbursement,
+                            activeThumbColor: AppColors.pastelMint,
+                            onChanged: (value) {
+                              if (!value) {
+                                final paid =
+                                    (linkedReimbursement?['paidAmount'] as num?)
+                                        ?.toDouble() ??
+                                    0;
+                                if (paid > 0) {
+                                  ScaffoldMessenger.of(ctx).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Este reembolso ya tiene pagos registrados y no se puede quitar.',
+                                      ),
+                                    ),
+                                  );
+                                  return;
+                                }
+                              }
+                              if (value) prefillReimbursementAmount();
+                              setM(() {
+                                isReimbursement = value;
+                                if (value) {
+                                  isHome = false;
+                                  isHouseholdShared = false;
+                                }
+                              });
+                            },
+                          ),
+                          if (isReimbursement) ...[
+                            Padding(
+                              padding: const EdgeInsets.only(left: 12),
+                              child: Column(
+                                children: [
+                                  TextField(
+                                    controller: reimbursementPersonCtrl,
+                                    decoration: const InputDecoration(
+                                      labelText: '¿Quién te debe?',
+                                      prefixIcon: Icon(Icons.person_outline),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  TextField(
+                                    controller: reimbursementAmountCtrl,
+                                    onChanged: (_) =>
+                                        isReimbursementAmountManuallyEdited =
+                                            true,
+                                    keyboardType:
+                                        const TextInputType.numberWithOptions(
+                                          decimal: true,
+                                        ),
+                                    decoration: InputDecoration(
+                                      labelText:
+                                          'Monto a devolver ($accountCurrency)',
+                                      helperText:
+                                          'Se completa con el total del gasto; puedes modificarlo.',
+                                      prefixIcon: const Icon(
+                                        Icons.payments_outlined,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ],
                         if (isHome) ...[
                           const SizedBox(height: 8),
                           DropdownButtonFormField<String>(
@@ -3365,7 +6625,9 @@ class _MainScreenState extends State<MainScreen> {
                               prefixIcon: Icon(Icons.person_outline),
                             ),
                             items: members
-                                .where((member) => member['id'] == activeMemberId)
+                                .where(
+                                  (member) => member['id'] == activeMemberId,
+                                )
                                 .map(
                                   (member) => DropdownMenuItem<String>(
                                     value: member['id'] as String,
@@ -3379,7 +6641,7 @@ class _MainScreenState extends State<MainScreen> {
                               }
                             },
                           ),
-                          if (isExpense) ...[
+                          if (isExpense && isHouseholdShared) ...[
                             const SizedBox(height: 14),
                             const Text(
                               '¿Quiénes participan en este gasto?',
@@ -3388,7 +6650,10 @@ class _MainScreenState extends State<MainScreen> {
                             const SizedBox(height: 4),
                             const Text(
                               'Solo estas personas asumirán una parte del gasto.',
-                              style: TextStyle(fontSize: 12, color: Colors.grey),
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.grey,
+                              ),
                             ),
                             ...members.map(
                               (member) => CheckboxListTile(
@@ -3428,7 +6693,10 @@ class _MainScreenState extends State<MainScreen> {
                               ],
                               selected: {customSplit ? 'CUSTOM' : 'EQUAL'},
                               onSelectionChanged: (selection) {
-                                setM(() => customSplit = selection.first == 'CUSTOM');
+                                setM(
+                                  () =>
+                                      customSplit = selection.first == 'CUSTOM',
+                                );
                               },
                             ),
                             if (customSplit)
@@ -3442,8 +6710,9 @@ class _MainScreenState extends State<MainScreen> {
                                     (member) => Padding(
                                       padding: const EdgeInsets.only(top: 8),
                                       child: TextFormField(
-                                        initialValue: customShareAmounts[
-                                            member['id'] as String],
+                                        initialValue:
+                                            customShareAmounts[member['id']
+                                                as String],
                                         keyboardType:
                                             const TextInputType.numberWithOptions(
                                               decimal: true,
@@ -3456,8 +6725,9 @@ class _MainScreenState extends State<MainScreen> {
                                           ),
                                         ),
                                         onChanged: (value) =>
-                                            customShareAmounts[
-                                                member['id'] as String] = value,
+                                            customShareAmounts[member['id']
+                                                    as String] =
+                                                value,
                                       ),
                                     ),
                                   ),
@@ -3745,17 +7015,62 @@ class _MainScreenState extends State<MainScreen> {
                               ),
                             ),
                             onPressed: () async {
-                              final a = double.tryParse(amtCtrl.text);
-                              if (a != null && a > 0) {
-                                final totalInstallments = int.tryParse(installmentTotalCtrl.text) ?? 1;
-                                final paidInstallments = int.tryParse(installmentPaidCtrl.text) ?? 0;
-                                final installmentAmount = double.tryParse(installmentAmountCtrl.text) ?? (a / totalInstallments);
-                                if (isInstallmentPurchase && (totalInstallments < 2 || paidInstallments < 0 || paidInstallments > totalInstallments || installmentAmount <= 0)) {
-                                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Revisa las cuotas totales, las ya pagadas y el monto de cuota.')));
+                              final a = double.tryParse(
+                                amtCtrl.text.replaceAll(',', '.'),
+                              );
+                              if (a == null || a <= 0) {
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Ingresa un monto válido.'),
+                                  ),
+                                );
+                                return;
+                              }
+                              final alreadyReceived =
+                                  (linkedReimbursement?['paidAmount'] as num?)
+                                      ?.toDouble() ??
+                                  0;
+                              if (alreadyReceived > 0 &&
+                                  (!isExpense || !isReimbursement)) {
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Este reembolso ya tiene pagos registrados y debe mantenerse vinculado al gasto.',
+                                    ),
+                                  ),
+                                );
+                                return;
+                              }
+                              {
+                                final totalInstallments =
+                                    int.tryParse(installmentTotalCtrl.text) ??
+                                    1;
+                                final paidInstallments =
+                                    int.tryParse(installmentPaidCtrl.text) ?? 0;
+                                final installmentAmount =
+                                    double.tryParse(
+                                      installmentAmountCtrl.text.replaceAll(
+                                        ',',
+                                        '.',
+                                      ),
+                                    ) ??
+                                    (a / totalInstallments);
+                                if (isInstallmentPurchase &&
+                                    (totalInstallments < 2 ||
+                                        paidInstallments < 0 ||
+                                        paidInstallments > totalInstallments ||
+                                        installmentAmount <= 0)) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Revisa las cuotas totales, las ya pagadas y el monto de cuota.',
+                                      ),
+                                    ),
+                                  );
                                   return;
                                 }
                                 List<Map<String, dynamic>>? householdShares;
-                                if (isHome && isExpense) {
+                                if (isHome && isExpense && isHouseholdShared) {
                                   if (selectedShareMemberIds.isEmpty) {
                                     ScaffoldMessenger.of(context).showSnackBar(
                                       const SnackBar(
@@ -3771,15 +7086,20 @@ class _MainScreenState extends State<MainScreen> {
                                     var assigned = 0.0;
                                     for (final member in members) {
                                       final id = member['id'] as String;
-                                      if (!selectedShareMemberIds.contains(id)) {
+                                      if (!selectedShareMemberIds.contains(
+                                        id,
+                                      )) {
                                         continue;
                                       }
-                                      final share = double.tryParse(
+                                      final share =
+                                          double.tryParse(
                                             customShareAmounts[id] ?? '',
                                           ) ??
                                           -1;
                                       if (share < 0) {
-                                        ScaffoldMessenger.of(context).showSnackBar(
+                                        ScaffoldMessenger.of(
+                                          context,
+                                        ).showSnackBar(
                                           const SnackBar(
                                             content: Text(
                                               'Indica un monto válido para cada participante.',
@@ -3795,7 +7115,9 @@ class _MainScreenState extends State<MainScreen> {
                                       });
                                     }
                                     if ((assigned - a).abs() > 0.01) {
-                                      ScaffoldMessenger.of(context).showSnackBar(
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
                                         SnackBar(
                                           content: Text(
                                             'Los montos acordados deben sumar ${_format(a)}.',
@@ -3805,7 +7127,8 @@ class _MainScreenState extends State<MainScreen> {
                                       return;
                                     }
                                   } else {
-                                    final share = a / selectedShareMemberIds.length;
+                                    final share =
+                                        a / selectedShareMemberIds.length;
                                     householdShares = members
                                         .where(
                                           (member) => selectedShareMemberIds
@@ -3823,11 +7146,143 @@ class _MainScreenState extends State<MainScreen> {
                                 final account = accounts.firstWhere(
                                   (item) => item['id'] == selectedAcc,
                                 );
-                                if (isInstallmentPurchase && installmentAmountCtrl.text.trim().isNotEmpty) {
-                                  final configuredRate = (account['installmentInterestRate'] as num? ?? 0).toDouble();
-                                  if (configuredRate == 0 && totalInstallments > 1 && installmentAmount > (a / totalInstallments) + 0.005) {
-                                    final inferredRate = (((installmentAmount * totalInstallments) / a) - 1) * 100;
-                                    await LocalDbService.updateLocalAccountInterest(selectedAcc, inferredRate);
+                                final accountCurrency =
+                                    account['currency'] as String? ?? 'PEN';
+                                if (isHome &&
+                                    isExpense &&
+                                    isHouseholdShared &&
+                                    accountCurrency != 'PEN') {
+                                  ScaffoldMessenger.of(ctx).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Los gastos divididos se consolidan en soles. Para incluir este gasto en la división, usa una cuenta en PEN o desactiva “Dividir este gasto entre miembros”.',
+                                      ),
+                                    ),
+                                  );
+                                  return;
+                                }
+                                var accountAmount = a;
+                                double? transactionExchangeRate;
+                                var savedRateSource = 'SAME_CURRENCY';
+                                String? savedRateProvider;
+                                String? savedRateDate;
+                                if (selectedCurrency != accountCurrency) {
+                                  final supportsMultiple =
+                                      account['multiCurrency'] == 1 ||
+                                      account['multiCurrency'] == true;
+                                  if (!supportsMultiple) {
+                                    ScaffoldMessenger.of(ctx).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Esta cuenta solo admite su moneda configurada.',
+                                        ),
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  if (exchangeRateSource == 'DAILY' &&
+                                      ((selectedCurrency == 'USD' &&
+                                              accountCurrency == 'PEN') ||
+                                          (selectedCurrency == 'PEN' &&
+                                              accountCurrency == 'USD'))) {
+                                    final rateForSelectedDate =
+                                        dailyUsdToPen != null &&
+                                            dailyRateDate != null &&
+                                            isSameDay(
+                                              dailyRateDate!,
+                                              selectedDate,
+                                            )
+                                        ? dailyUsdToPen
+                                        : await loadDailyRate(selectedDate);
+                                    if (rateForSelectedDate == null ||
+                                        !ctx.mounted) {
+                                      return;
+                                    }
+                                    accountAmount = ExchangeRateService.convert(
+                                      amount: a,
+                                      from: selectedCurrency,
+                                      to: accountCurrency,
+                                      usdToPen: rateForSelectedDate,
+                                    );
+                                    transactionExchangeRate = accountAmount / a;
+                                    savedRateSource = 'DAILY';
+                                    savedRateProvider = dailyRateProvider;
+                                    savedRateDate = dailyRateEffectiveDate
+                                        ?.toIso8601String()
+                                        .split('T')
+                                        .first;
+                                  } else {
+                                    final manualRate = double.tryParse(
+                                      exchangeRateCtrl.text.replaceAll(
+                                        ',',
+                                        '.',
+                                      ),
+                                    );
+                                    if (manualRate == null ||
+                                        !manualRate.isFinite ||
+                                        manualRate <= 0) {
+                                      ScaffoldMessenger.of(ctx).showSnackBar(
+                                        const SnackBar(
+                                          content: Text(
+                                            'Ingresa un tipo de cambio válido para convertir el movimiento.',
+                                          ),
+                                        ),
+                                      );
+                                      return;
+                                    }
+                                    transactionExchangeRate = manualRate;
+                                    accountAmount = a * manualRate;
+                                    savedRateSource = 'MANUAL';
+                                  }
+                                }
+                                final accountInstallmentAmount =
+                                    installmentAmount * (accountAmount / a);
+                                if (householdShares != null) {
+                                  final accountCurrencyFactor =
+                                      accountAmount / a;
+                                  householdShares = householdShares
+                                      .map(
+                                        (share) => {
+                                          ...share,
+                                          'amount':
+                                              (share['amount'] as num) *
+                                              accountCurrencyFactor,
+                                        },
+                                      )
+                                      .toList();
+                                }
+                                String? reimbursementPerson;
+                                double? reimbursementAmount;
+                                if (isReimbursement && isExpense) {
+                                  reimbursementPerson = reimbursementPersonCtrl
+                                      .text
+                                      .trim();
+                                  final enteredAmount = reimbursementAmountCtrl
+                                      .text
+                                      .trim();
+                                  reimbursementAmount = enteredAmount.isEmpty
+                                      ? accountAmount
+                                      : double.tryParse(
+                                          enteredAmount.replaceAll(',', '.'),
+                                        );
+                                  if (reimbursementPerson.isEmpty ||
+                                      reimbursementAmount == null ||
+                                      !reimbursementAmount.isFinite ||
+                                      reimbursementAmount <= 0 ||
+                                      reimbursementAmount >
+                                          accountAmount + 0.01 ||
+                                      reimbursementAmount < alreadyReceived) {
+                                    ScaffoldMessenger.of(ctx).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Indica quién te debe y un monto válido, igual o mayor a lo ya recibido y no superior al gasto.',
+                                        ),
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  if (reimbursementAmount > accountAmount) {
+                                    reimbursementAmount = accountAmount;
                                   }
                                 }
                                 final category = allCategories
@@ -3839,24 +7294,177 @@ class _MainScreenState extends State<MainScreen> {
                                 final member = members.firstWhere(
                                   (item) => item['id'] == selectedMemberId,
                                 );
-                                final planId = isInstallmentPurchase ? 'cc-${DateTime.now().microsecondsSinceEpoch}' : null;
-                                final purchaseDate = DateTime.now().toIso8601String().split('T')[0];
-                                if (selectedMethod == 'Transferencia entre mis cuentas') {
-                                  if (selectedType != 'EXPENSE' || transferAccountId == null || transferAccountId == selectedAcc) {
-                                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Selecciona una cuenta de destino distinta.')));
+                                final planId =
+                                    isInstallmentPurchase && !isEditing
+                                    ? 'cc-${DateTime.now().microsecondsSinceEpoch}'
+                                    : null;
+                                final purchaseDate = selectedDate
+                                    .toIso8601String()
+                                    .split('T')[0];
+                                if (selectedMethod ==
+                                    'Transferencia entre mis cuentas') {
+                                  if (selectedType != 'EXPENSE' ||
+                                      transferAccountId == null ||
+                                      transferAccountId == selectedAcc) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Selecciona una cuenta de destino distinta.',
+                                        ),
+                                      ),
+                                    );
                                     return;
                                   }
-                                  final transferId = await LocalDbService.insertLocalTransfer(
-                                    fromAccountId: selectedAcc,
-                                    toAccountId: transferAccountId!,
-                                    amount: a,
-                                    date: purchaseDate,
-                                    description: descCtrl.text.isEmpty ? 'Transferencia entre mis cuentas' : descCtrl.text,
-                                    householdId: profile['id'] as String,
-                                    memberId: selectedMemberId,
-                                    paidBy: member['name'] as String,
-                                    currency: account['currency'] as String? ?? 'PEN',
+                                  final destinationAccount = accounts
+                                      .firstWhere(
+                                        (item) =>
+                                            item['id'] == transferAccountId,
+                                      );
+                                  final destinationCurrency =
+                                      destinationAccount['currency']
+                                          as String? ??
+                                      'PEN';
+                                  final sourceSupportsCurrency =
+                                      ExchangeRateService.accountSupportsCurrency(
+                                        accountCurrency: accountCurrency,
+                                        transactionCurrency: selectedCurrency,
+                                        multiCurrency:
+                                            account['multiCurrency'] == 1 ||
+                                            account['multiCurrency'] == true,
+                                      );
+                                  final destinationSupportsCurrency =
+                                      ExchangeRateService.accountSupportsCurrency(
+                                        accountCurrency: destinationCurrency,
+                                        transactionCurrency: selectedCurrency,
+                                        multiCurrency:
+                                            destinationAccount['multiCurrency'] ==
+                                                1 ||
+                                            destinationAccount['multiCurrency'] ==
+                                                true,
+                                      );
+                                  final destinationSupportsConversion =
+                                      ExchangeRateService.supportsConversion(
+                                        from: selectedCurrency,
+                                        to: destinationCurrency,
+                                      );
+                                  if (!sourceSupportsCurrency ||
+                                      (!destinationSupportsCurrency &&
+                                          !destinationSupportsConversion)) {
+                                    ScaffoldMessenger.of(ctx).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          'La transferencia entre $selectedCurrency y $destinationCurrency no admite conversión.',
+                                        ),
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  var transferUsdToPen = dailyUsdToPen;
+                                  if (showsExchangeRate) {
+                                    if (exchangeRateSource == 'DAILY') {
+                                      if (transferUsdToPen == null ||
+                                          dailyRateDate == null ||
+                                          !isSameDay(
+                                            dailyRateDate!,
+                                            selectedDate,
+                                          )) {
+                                        transferUsdToPen = await loadDailyRate(
+                                          selectedDate,
+                                        );
+                                      }
+                                      if (transferUsdToPen == null ||
+                                          !ctx.mounted) {
+                                        return;
+                                      }
+                                    } else {
+                                      final manualRate = double.tryParse(
+                                        exchangeRateCtrl.text.replaceAll(
+                                          ',',
+                                          '.',
+                                        ),
+                                      );
+                                      if (manualRate == null ||
+                                          !manualRate.isFinite ||
+                                          manualRate <= 0) {
+                                        ScaffoldMessenger.of(ctx).showSnackBar(
+                                          const SnackBar(
+                                            content: Text(
+                                              'Ingresa un tipo de cambio válido para la transferencia.',
+                                            ),
+                                          ),
+                                        );
+                                        return;
+                                      }
+                                      transferUsdToPen =
+                                          selectedCurrency == 'USD' &&
+                                              conversionAccountCurrency == 'PEN'
+                                          ? manualRate
+                                          : selectedCurrency == 'PEN' &&
+                                                conversionAccountCurrency ==
+                                                    'USD'
+                                          ? 1 / manualRate
+                                          : null;
+                                    }
+                                  }
+                                  double getTransferAccountAmount(
+                                    String targetCurrency,
+                                  ) {
+                                    if (targetCurrency == selectedCurrency) {
+                                      return a;
+                                    }
+                                    final rate = transferUsdToPen;
+                                    if (rate == null ||
+                                        !rate.isFinite ||
+                                        rate <= 0) {
+                                      throw StateError(
+                                        'No se pudo determinar el tipo de cambio de la transferencia.',
+                                      );
+                                    }
+                                    final convertedAmount =
+                                        ExchangeRateService.convert(
+                                          amount: a,
+                                          from: selectedCurrency,
+                                          to: targetCurrency,
+                                          usdToPen: rate,
+                                        );
+                                    return double.parse(
+                                      convertedAmount.toStringAsFixed(2),
+                                    );
+                                  }
+
+                                  final sourceAccountAmount = double.parse(
+                                    accountAmount.toStringAsFixed(2),
                                   );
+                                  final destinationAccountAmount =
+                                      getTransferAccountAmount(
+                                        destinationCurrency,
+                                      );
+                                  final transferId =
+                                      await LocalDbService.insertLocalTransfer(
+                                        fromAccountId: selectedAcc,
+                                        toAccountId: transferAccountId!,
+                                        amount: a,
+                                        fromAccountAmount: sourceAccountAmount,
+                                        toAccountAmount:
+                                            destinationAccountAmount,
+                                        date: purchaseDate,
+                                        description: descCtrl.text.isEmpty
+                                            ? 'Transferencia entre mis cuentas'
+                                            : descCtrl.text,
+                                        householdId: profile['id'] as String,
+                                        memberId: selectedMemberId,
+                                        paidBy: member['name'] as String,
+                                        currency: selectedCurrency,
+                                        exchangeRateSource:
+                                            savedRateSource == 'SAME_CURRENCY'
+                                            ? exchangeRateSource
+                                            : savedRateSource,
+                                        exchangeRateProvider: dailyRateProvider,
+                                        exchangeRateDate: dailyRateEffectiveDate
+                                            ?.toIso8601String()
+                                            .split('T')
+                                            .first,
+                                      );
                                   for (final file in pendingAttachments) {
                                     await LocalDbService.insertLocalAttachment(
                                       entityType: 'TRANSACTION',
@@ -3870,41 +7478,122 @@ class _MainScreenState extends State<MainScreen> {
                                   await loadLocalData();
                                   return;
                                 }
-                                final transactionId = await LocalDbService.insertLocalTransaction(
-                                  accountId: selectedAcc,
-                                  categoryId: selectedCat,
-                                  accountName: account['name'] as String,
-                                  categoryName:
-                                      category?['name'] as String? ?? 'General',
-                                  amount: a,
-                                  type: selectedType,
-                                  date: purchaseDate,
-                                  description: descCtrl.text,
-                                  isHouseholdExpense: isHome,
-                                  householdId: profile['id'] as String,
-                                  memberId: selectedMemberId,
-                                  paidBy: member['name'] as String,
-                                  storeName: storeCtrl.text.isNotEmpty
-                                      ? storeCtrl.text
-                                      : null,
-                                  locationAddress: addressCtrl.text.isNotEmpty
-                                      ? addressCtrl.text
-                                      : null,
-                                  latitude: selectedLocation?.latitude,
-                                  longitude: selectedLocation?.longitude,
-                                  currency:
-                                      account['currency'] as String? ?? 'PEN',
-                                  items: (isExpense && items.isNotEmpty)
-                                      ? items
-                                      : null,
-                                  householdShares: householdShares,
-                                  installmentPlanId: planId,
-                                  installmentTotal: isInstallmentPurchase ? totalInstallments : null,
-                                  installmentPaid: isInstallmentPurchase ? paidInstallments : 0,
-                                  installmentAmount: isInstallmentPurchase ? installmentAmount : null,
-                                  installmentStartDate: isInstallmentPurchase ? purchaseDate : null,
-                                  transactionMethod: selectedMethod,
-                                );
+                                if (isEditing) {
+                                  await LocalDbService.updateLocalTransaction(
+                                    id: prefilledData!['id'] as int,
+                                    accountId: selectedAcc,
+                                    accountName: account['name'] as String,
+                                    categoryId: selectedCat,
+                                    categoryName:
+                                        category?['name'] as String? ??
+                                        'General',
+                                    type: selectedType,
+                                    date: purchaseDate,
+                                    description: descCtrl.text,
+                                    isHouseholdExpense: isHome,
+                                    isHouseholdShared: isHouseholdShared,
+                                    householdId: profile['id'] as String,
+                                    memberId: selectedMemberId,
+                                    paidBy: member['name'] as String,
+                                    currency: selectedCurrency,
+                                    accountAmount: accountAmount,
+                                    exchangeRate: transactionExchangeRate,
+                                    exchangeRateSource: savedRateSource,
+                                    exchangeRateProvider: savedRateProvider,
+                                    exchangeRateDate: savedRateDate,
+                                    householdShares: householdShares,
+                                    reimbursementPerson: reimbursementPerson,
+                                    reimbursementAmount: reimbursementAmount,
+                                    reimbursementCurrency: accountCurrency,
+                                    items: isExpense && items.isNotEmpty
+                                        ? items
+                                        : null,
+                                    storeName: storeCtrl.text.isNotEmpty
+                                        ? storeCtrl.text
+                                        : null,
+                                    locationAddress: addressCtrl.text.isNotEmpty
+                                        ? addressCtrl.text
+                                        : null,
+                                    latitude:
+                                        selectedLocation?.latitude ??
+                                        (prefilledData['latitude'] as num?)
+                                            ?.toDouble(),
+                                    longitude:
+                                        selectedLocation?.longitude ??
+                                        (prefilledData['longitude'] as num?)
+                                            ?.toDouble(),
+                                    transactionMethod: selectedMethod,
+                                    subscriptionId: subscriptionId,
+                                    subscriptionDueDate: subscriptionDueDate,
+                                  );
+                                  Navigator.pop(ctx);
+                                  await loadLocalData();
+                                  return;
+                                }
+                                final transactionId =
+                                    await LocalDbService.insertLocalTransaction(
+                                      accountId: selectedAcc,
+                                      categoryId: selectedCat,
+                                      accountName: account['name'] as String,
+                                      categoryName:
+                                          category?['name'] as String? ??
+                                          'General',
+                                      amount: a,
+                                      type: selectedType,
+                                      date: purchaseDate,
+                                      description: descCtrl.text,
+                                      isHouseholdExpense: isHome,
+                                      isHouseholdShared: isHouseholdShared,
+                                      householdId: profile['id'] as String,
+                                      memberId: selectedMemberId,
+                                      paidBy: member['name'] as String,
+                                      storeName: storeCtrl.text.isNotEmpty
+                                          ? storeCtrl.text
+                                          : null,
+                                      locationAddress:
+                                          addressCtrl.text.isNotEmpty
+                                          ? addressCtrl.text
+                                          : null,
+                                      latitude: selectedLocation?.latitude,
+                                      longitude: selectedLocation?.longitude,
+                                      currency: selectedCurrency,
+                                      items: (isExpense && items.isNotEmpty)
+                                          ? items
+                                          : null,
+                                      householdShares: householdShares,
+                                      reimbursementPerson: reimbursementPerson,
+                                      reimbursementAmount: reimbursementAmount,
+                                      reimbursementCurrency: accountCurrency,
+                                      accountAmount: accountAmount,
+                                      exchangeRate: transactionExchangeRate,
+                                      exchangeRateSource: savedRateSource,
+                                      exchangeRateProvider: savedRateProvider,
+                                      exchangeRateDate: savedRateDate,
+                                      subscriptionId: subscriptionId,
+                                      subscriptionDueDate: subscriptionDueDate,
+                                      installmentPlanId: planId,
+                                      installmentTotal: isInstallmentPurchase
+                                          ? totalInstallments
+                                          : null,
+                                      installmentPaid: isInstallmentPurchase
+                                          ? paidInstallments
+                                          : 0,
+                                      installmentAmount: isInstallmentPurchase
+                                          ? accountInstallmentAmount
+                                          : null,
+                                      installmentOriginalAmount:
+                                          isInstallmentPurchase
+                                          ? installmentAmount
+                                          : null,
+                                      installmentCurrency: isInstallmentPurchase
+                                          ? selectedCurrency
+                                          : null,
+                                      installmentStartDate:
+                                          isInstallmentPurchase
+                                          ? purchaseDate
+                                          : null,
+                                      transactionMethod: selectedMethod,
+                                    );
                                 for (final file in pendingAttachments) {
                                   await LocalDbService.insertLocalAttachment(
                                     entityType: 'TRANSACTION',
@@ -3914,7 +7603,8 @@ class _MainScreenState extends State<MainScreen> {
                                     mimeType: file.mimeType,
                                   );
                                 }
-                                if (isInstallmentPurchase && paidInstallments > 0) {
+                                if (isInstallmentPurchase &&
+                                    paidInstallments > 0) {
                                   for (var i = 1; i <= paidInstallments; i++) {
                                     await LocalDbService.insertLocalTransaction(
                                       accountId: selectedAcc,
@@ -3924,12 +7614,18 @@ class _MainScreenState extends State<MainScreen> {
                                       amount: installmentAmount,
                                       type: 'INCOME',
                                       date: purchaseDate,
-                                      description: 'Abono histórico cuota $i/$totalInstallments • ${descCtrl.text}',
+                                      description:
+                                          'Abono histórico cuota $i/$totalInstallments • ${descCtrl.text}',
                                       isHouseholdExpense: false,
                                       householdId: profile['id'] as String,
                                       memberId: selectedMemberId,
                                       paidBy: member['name'] as String,
-                                      currency: account['currency'] as String? ?? 'PEN',
+                                      currency: selectedCurrency,
+                                      accountAmount: accountInstallmentAmount,
+                                      exchangeRate: transactionExchangeRate,
+                                      exchangeRateSource: savedRateSource,
+                                      exchangeRateProvider: savedRateProvider,
+                                      exchangeRateDate: savedRateDate,
                                       installmentPlanId: planId,
                                     );
                                   }
@@ -3939,7 +7635,13 @@ class _MainScreenState extends State<MainScreen> {
                               }
                             },
                             child: Text(
-                              isExpense ? 'Guardar Gasto' : 'Guardar Ingreso',
+                              isEditing
+                                  ? 'Guardar cambios'
+                                  : isSubscriptionPayment
+                                  ? 'Registrar pago'
+                                  : isExpense
+                                  ? 'Guardar Gasto'
+                                  : 'Guardar Ingreso',
                               style: const TextStyle(
                                 fontWeight: FontWeight.bold,
                                 fontSize: 16,
@@ -3962,6 +7664,14 @@ class _MainScreenState extends State<MainScreen> {
   // 2. DIÁLOGO CREAR / EDITAR CUENTA
   void _showAccDialog({Map<String, dynamic>? accountToEdit}) {
     final isEditing = accountToEdit != null;
+    final hasTransactions =
+        isEditing &&
+        allTransactions.any(
+          (transaction) => transaction['accountId'] == accountToEdit['id'],
+        );
+    final currencyLocked =
+        isEditing &&
+        (hasTransactions || (accountToEdit['balance'] as num? ?? 0) != 0);
     final accountTypes = this.accountTypes;
     final activeMemberId =
         localHouseholdProfile?['activeMemberId'] as String? ??
@@ -3994,6 +7704,14 @@ class _MainScreenState extends State<MainScreen> {
     String selectedCurrency = isEditing
         ? (accountToEdit['currency'] ?? 'PEN')
         : 'PEN';
+    var multiCurrency =
+        isEditing &&
+        (accountToEdit['multiCurrency'] == 1 ||
+            accountToEdit['multiCurrency'] == true);
+    var availableForUse =
+        !isEditing ||
+        accountToEdit['availableForUse'] == 1 ||
+        accountToEdit['availableForUse'] == true;
     bool isShared = isEditing
         ? (accountToEdit['isShared'] == 1 || accountToEdit['isShared'] == true)
         : false;
@@ -4014,8 +7732,13 @@ class _MainScreenState extends State<MainScreen> {
           ? '${accountToEdit['paymentDueDay']}'
           : '',
     );
-    final interestRateCtrl = TextEditingController(
-      text: isEditing ? '${accountToEdit['installmentInterestRate'] ?? 0}' : '0',
+    final installmentTeaCtrl = TextEditingController(
+      text: isEditing ? '${accountToEdit['installmentTea'] ?? 0}' : '0',
+    );
+    final minimumPaymentPercentageCtrl = TextEditingController(
+      text: isEditing
+          ? '${accountToEdit['minimumPaymentPercentage'] ?? 0}'
+          : '10',
     );
 
     showModalBottomSheet(
@@ -4036,259 +7759,381 @@ class _MainScreenState extends State<MainScreen> {
                 bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
               ),
               child: StatefulBuilder(
-                builder: (ctx, setM) => Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      isEditing ? 'Editar Cuenta' : 'Nueva Cuenta',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 18,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    TextField(
-                      controller: nameCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Nombre de la cuenta',
-                        prefixIcon: Icon(Icons.credit_card_outlined),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    DropdownButtonFormField<int>(
-                      value: selectedTypeId,
-                      decoration: const InputDecoration(
-                        labelText: 'Tipo de Cuenta',
-                        prefixIcon: Icon(Icons.account_balance_outlined),
-                      ),
-                      items: accountTypes
-                          .map(
-                            (t) => DropdownMenuItem<int>(
-                              value: t['id'],
-                              child: Text(t['name']),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (v) => setM(() => selectedTypeId = v!),
-                    ),
-                    if ((accountTypes.firstWhere(
-                              (t) => t['id'] == selectedTypeId,
-                            )['name'] as String)
-                        .toLowerCase()
-                        .contains('crédito')) ...[
-                      const SizedBox(height: 8),
-                      const Text(
-                        'Ciclo de facturación de la tarjeta',
-                        style: TextStyle(fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: statementDayCtrl,
-                              keyboardType: TextInputType.number,
-                              decoration: const InputDecoration(
-                                labelText: 'Día de corte',
-                                hintText: '1–31',
-                                prefixIcon: Icon(Icons.event_repeat_outlined),
+                builder: (ctx, setM) => ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.of(ctx).size.height * 0.9,
+                  ),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          isEditing ? 'Editar Cuenta' : 'Nueva Cuenta',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 18,
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        TextField(
+                          controller: nameCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Nombre de la cuenta',
+                            prefixIcon: Icon(Icons.credit_card_outlined),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        DropdownButtonFormField<int>(
+                          value: selectedTypeId,
+                          decoration: const InputDecoration(
+                            labelText: 'Tipo de Cuenta',
+                            prefixIcon: Icon(Icons.account_balance_outlined),
+                          ),
+                          items: accountTypes
+                              .map(
+                                (t) => DropdownMenuItem<int>(
+                                  value: t['id'],
+                                  child: Text(t['name']),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (v) => setM(() => selectedTypeId = v!),
+                        ),
+                        if ((accountTypes.firstWhere(
+                                  (t) => t['id'] == selectedTypeId,
+                                )['name']
+                                as String)
+                            .toLowerCase()
+                            .contains('crédito')) ...[
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Ciclo de facturación de la tarjeta',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 4),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: statementDayCtrl,
+                                  keyboardType: TextInputType.number,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Día de corte',
+                                    hintText: '1–31',
+                                    prefixIcon: Icon(
+                                      Icons.event_repeat_outlined,
+                                    ),
+                                  ),
+                                ),
                               ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: TextField(
+                                  controller: paymentDueDayCtrl,
+                                  keyboardType: TextInputType.number,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Día de pago',
+                                    hintText: '1–31',
+                                    prefixIcon: Icon(Icons.payments_outlined),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const Text(
+                            'El corte separa el estado de cuenta; el día de pago es la fecha límite para evitar mora.',
+                            style: TextStyle(fontSize: 11, color: Colors.grey),
+                          ),
+                          const SizedBox(height: 8),
+                          TextField(
+                            controller: installmentTeaCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: const InputDecoration(
+                              labelText: 'TEA de financiamiento (%)',
+                              hintText: '0 para cuotas sin intereses',
+                              helperText:
+                                  'Se usa para estimar la cuota fija; puedes cambiar el monto al registrar la compra.',
+                              prefixIcon: Icon(Icons.percent_outlined),
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: TextField(
-                              controller: paymentDueDayCtrl,
-                              keyboardType: TextInputType.number,
-                              decoration: const InputDecoration(
-                                labelText: 'Día de pago',
-                                hintText: '1–31',
-                                prefixIcon: Icon(Icons.payments_outlined),
-                              ),
+                          const SizedBox(height: 8),
+                          TextField(
+                            controller: minimumPaymentPercentageCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: const InputDecoration(
+                              labelText: 'Porcentaje mínimo estimado',
+                              hintText: 'Ej. 10',
+                              helperText:
+                                  'Solo se usa como estimación si no cargas el pago mínimo real del estado de cuenta.',
+                              prefixIcon: Icon(Icons.percent_outlined),
                             ),
                           ),
                         ],
-                      ),
-                      const Text(
-                        'El corte separa el estado de cuenta; el día de pago es la fecha límite para evitar mora.',
-                        style: TextStyle(fontSize: 11, color: Colors.grey),
-                      ),
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: interestRateCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                        decoration: const InputDecoration(
-                          labelText: 'Interés por cuota (%)',
-                          hintText: '0 si no aplica',
-                          prefixIcon: Icon(Icons.percent_outlined),
+                        const SizedBox(height: 8),
+                        DropdownButtonFormField<String>(
+                          value: selectedCurrency,
+                          decoration: const InputDecoration(
+                            labelText: 'Moneda',
+                            prefixIcon: Icon(Icons.monetization_on_outlined),
+                          ),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'PEN',
+                              child: Text('Soles (PEN - S/)'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'USD',
+                              child: Text('Dólares (USD - \$)'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'EUR',
+                              child: Text('Euros (EUR - €)'),
+                            ),
+                          ],
+                          onChanged: currencyLocked
+                              ? null
+                              : (v) => setM(() => selectedCurrency = v!),
                         ),
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                    DropdownButtonFormField<String>(
-                      value: selectedCurrency,
-                      decoration: const InputDecoration(
-                        labelText: 'Moneda',
-                        prefixIcon: Icon(Icons.monetization_on_outlined),
-                      ),
-                      items: const [
-                        DropdownMenuItem(
-                          value: 'PEN',
-                          child: Text('Soles (PEN - S/)'),
+                        if (currencyLocked)
+                          const Padding(
+                            padding: EdgeInsets.only(top: 4),
+                            child: Text(
+                              'La moneda no se puede cambiar cuando la cuenta ya tiene saldo o movimientos; así se conservan los saldos históricos.',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Colors.grey,
+                              ),
+                            ),
+                          ),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Permitir más de una moneda'),
+                          subtitle: const Text(
+                            'Los movimientos pueden registrarse en otra moneda y se convertirán al saldo de esta cuenta.',
+                          ),
+                          value: multiCurrency,
+                          onChanged: (value) =>
+                              setM(() => multiCurrency = value),
                         ),
-                        DropdownMenuItem(
-                          value: 'USD',
-                          child: Text('Dólares (USD - \$)'),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Dinero disponible para usar'),
+                          subtitle: const Text(
+                            'Desactívalo para ahorros que quieres mantener separados del dinero de uso diario.',
+                          ),
+                          value: availableForUse,
+                          onChanged: (value) =>
+                              setM(() => availableForUse = value),
                         ),
-                        DropdownMenuItem(
-                          value: 'EUR',
-                          child: Text('Euros (EUR - €)'),
+                        if (!isEditing) ...[
+                          const SizedBox(height: 8),
+                          TextField(
+                            controller: balCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: const InputDecoration(
+                              labelText: 'Saldo Inicial / Línea Total',
+                              prefixIcon: Icon(Icons.attach_money),
+                            ),
+                          ),
+                        ],
+                        if (initialData?['household'] != null)
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text(
+                              '👥 Fondo Compartido del Hogar',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            value: isShared,
+                            activeColor: AppColors.pastelSage,
+                            onChanged: (v) => setM(() {
+                              isShared = v;
+                              if (isShared) allowHouseholdPayments = true;
+                              if (!isShared && ownerMemberId.isEmpty) {
+                                ownerMemberId = activeMemberId;
+                              }
+                            }),
+                          ),
+                        if (!isShared && isActiveHouseholdOwner)
+                          DropdownButtonFormField<String>(
+                            value: ownerMemberId,
+                            decoration: const InputDecoration(
+                              labelText: 'Propietario de la cuenta',
+                              prefixIcon: Icon(Icons.person_outline),
+                            ),
+                            items: householdMembers
+                                .map(
+                                  (member) => DropdownMenuItem<String>(
+                                    value: member['id'] as String,
+                                    child: Text(member['name'] as String),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (value) {
+                              if (value != null) {
+                                setM(() => ownerMemberId = value);
+                              }
+                            },
+                          ),
+                        if (!isShared)
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text(
+                              'Permitir recibir pagos del hogar',
+                              style: TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                            subtitle: const Text(
+                              'Otros miembros podrán elegir esta cuenta como destino, pero no verla para gastar.',
+                              style: TextStyle(fontSize: 11),
+                            ),
+                            value: allowHouseholdPayments,
+                            activeColor: AppColors.pastelLavender,
+                            onChanged: (value) =>
+                                setM(() => allowHouseholdPayments = value),
+                          ),
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 48,
+                          child: ElevatedButton(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppColors.pastelSage,
+                              foregroundColor: Colors.white,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            onPressed: () async {
+                              if (nameCtrl.text.trim().isEmpty) return;
+                              final typeName =
+                                  accountTypes.firstWhere(
+                                        (t) => t['id'] == selectedTypeId,
+                                      )['name']
+                                      as String;
+                              final isCreditAccount = typeName
+                                  .toLowerCase()
+                                  .contains('crédito');
+                              final statementDay = int.tryParse(
+                                statementDayCtrl.text,
+                              );
+                              final paymentDueDay = int.tryParse(
+                                paymentDueDayCtrl.text,
+                              );
+                              final installmentTeaText = installmentTeaCtrl.text
+                                  .trim()
+                                  .replaceAll(',', '.');
+                              final installmentTea = installmentTeaText.isEmpty
+                                  ? 0.0
+                                  : double.tryParse(installmentTeaText);
+                              final minimumPaymentPercentage =
+                                  double.tryParse(
+                                    minimumPaymentPercentageCtrl.text
+                                        .replaceAll(',', '.'),
+                                  ) ??
+                                  0;
+                              if (minimumPaymentPercentage < 0 ||
+                                  minimumPaymentPercentage > 100) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'El porcentaje mínimo debe estar entre 0 y 100.',
+                                    ),
+                                  ),
+                                );
+                                return;
+                              }
+                              if (isCreditAccount &&
+                                  (installmentTea == null ||
+                                      !installmentTea.isFinite ||
+                                      installmentTea < 0)) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Ingresa una TEA válida mayor o igual a 0.',
+                                    ),
+                                  ),
+                                );
+                                return;
+                              }
+                              if (isCreditAccount &&
+                                  ((statementDay != null &&
+                                          (statementDay < 1 ||
+                                              statementDay > 31)) ||
+                                      (paymentDueDay != null &&
+                                          (paymentDueDay < 1 ||
+                                              paymentDueDay > 31)))) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Los días de corte y pago deben estar entre 1 y 31.',
+                                    ),
+                                  ),
+                                );
+                                return;
+                              }
+                              if (isEditing) {
+                                await LocalDbService.updateLocalAccount(
+                                  id: accountToEdit['id'],
+                                  name: nameCtrl.text.trim(),
+                                  accountTypeId: selectedTypeId,
+                                  typeName: typeName,
+                                  currency: selectedCurrency,
+                                  isShared: isShared,
+                                  ownerMemberId: ownerMemberId,
+                                  allowHouseholdPayments:
+                                      allowHouseholdPayments,
+                                  multiCurrency: multiCurrency,
+                                  availableForUse: availableForUse,
+                                  statementDay: statementDay,
+                                  paymentDueDay: paymentDueDay,
+                                  installmentTea: installmentTea ?? 0,
+                                  minimumPaymentPercentage:
+                                      minimumPaymentPercentage,
+                                );
+                              } else {
+                                await LocalDbService.insertLocalAccount(
+                                  name: nameCtrl.text.trim(),
+                                  accountTypeId: selectedTypeId,
+                                  typeName: typeName,
+                                  initialBalance:
+                                      double.tryParse(balCtrl.text) ?? 0.0,
+                                  currency: selectedCurrency,
+                                  isShared: isShared,
+                                  ownerMemberId: ownerMemberId,
+                                  allowHouseholdPayments:
+                                      allowHouseholdPayments,
+                                  multiCurrency: multiCurrency,
+                                  availableForUse: availableForUse,
+                                  statementDay: statementDay,
+                                  paymentDueDay: paymentDueDay,
+                                  installmentTea: installmentTea ?? 0,
+                                  minimumPaymentPercentage:
+                                      minimumPaymentPercentage,
+                                );
+                              }
+                              Navigator.pop(ctx);
+                              loadLocalData();
+                            },
+                            child: Text(
+                              isEditing ? 'Actualizar Cuenta' : 'Crear Cuenta',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
                         ),
                       ],
-                      onChanged: (v) => setM(() => selectedCurrency = v!),
                     ),
-                    if (!isEditing) ...[
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: balCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'Saldo Inicial / Línea Total',
-                          prefixIcon: Icon(Icons.attach_money),
-                        ),
-                      ),
-                    ],
-                    if (initialData?['household'] != null)
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text(
-                          '👥 Fondo Compartido del Hogar',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        value: isShared,
-                        activeColor: AppColors.pastelSage,
-                        onChanged: (v) => setM(() {
-                          isShared = v;
-                          if (isShared) allowHouseholdPayments = true;
-                          if (!isShared && ownerMemberId.isEmpty) {
-                            ownerMemberId = activeMemberId;
-                          }
-                        }),
-                      ),
-                    if (!isShared && isActiveHouseholdOwner)
-                      DropdownButtonFormField<String>(
-                        value: ownerMemberId,
-                        decoration: const InputDecoration(
-                          labelText: 'Propietario de la cuenta',
-                          prefixIcon: Icon(Icons.person_outline),
-                        ),
-                        items: householdMembers
-                            .map(
-                              (member) => DropdownMenuItem<String>(
-                                value: member['id'] as String,
-                                child: Text(member['name'] as String),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (value) {
-                          if (value != null) {
-                            setM(() => ownerMemberId = value);
-                          }
-                        },
-                      ),
-                    if (!isShared)
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text(
-                          'Permitir recibir pagos del hogar',
-                          style: TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        subtitle: const Text(
-                          'Otros miembros podrán elegir esta cuenta como destino, pero no verla para gastar.',
-                          style: TextStyle(fontSize: 11),
-                        ),
-                        value: allowHouseholdPayments,
-                        activeColor: AppColors.pastelLavender,
-                        onChanged: (value) =>
-                            setM(() => allowHouseholdPayments = value),
-                      ),
-                    const SizedBox(height: 16),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 48,
-                      child: ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: AppColors.pastelSage,
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                        onPressed: () async {
-                          if (nameCtrl.text.trim().isEmpty) return;
-                          final typeName =
-                              accountTypes.firstWhere(
-                                    (t) => t['id'] == selectedTypeId,
-                                  )['name']
-                                  as String;
-                          final isCreditAccount = typeName.toLowerCase().contains('crédito');
-                          final statementDay = int.tryParse(statementDayCtrl.text);
-                          final paymentDueDay = int.tryParse(paymentDueDayCtrl.text);
-                          final interestRate = double.tryParse(interestRateCtrl.text.replaceAll(',', '.')) ?? 0;
-                          if (isCreditAccount &&
-                              ((statementDay != null && (statementDay < 1 || statementDay > 31)) ||
-                                  (paymentDueDay != null && (paymentDueDay < 1 || paymentDueDay > 31)))) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Los días de corte y pago deben estar entre 1 y 31.')),
-                            );
-                            return;
-                          }
-                          if (isEditing) {
-                            await LocalDbService.updateLocalAccount(
-                              id: accountToEdit['id'],
-                              name: nameCtrl.text.trim(),
-                              accountTypeId: selectedTypeId,
-                              typeName: typeName,
-                              currency: selectedCurrency,
-                              isShared: isShared,
-                              ownerMemberId: ownerMemberId,
-                              allowHouseholdPayments: allowHouseholdPayments,
-                              statementDay: statementDay,
-                              paymentDueDay: paymentDueDay,
-                              installmentInterestRate: interestRate,
-                            );
-                          } else {
-                            await LocalDbService.insertLocalAccount(
-                              name: nameCtrl.text.trim(),
-                              accountTypeId: selectedTypeId,
-                              typeName: typeName,
-                              initialBalance:
-                                  double.tryParse(balCtrl.text) ?? 0.0,
-                              currency: selectedCurrency,
-                              isShared: isShared,
-                              ownerMemberId: ownerMemberId,
-                              allowHouseholdPayments: allowHouseholdPayments,
-                              statementDay: statementDay,
-                              paymentDueDay: paymentDueDay,
-                              installmentInterestRate: interestRate,
-                            );
-                          }
-                          Navigator.pop(ctx);
-                          loadLocalData();
-                        },
-                        child: Text(
-                          isEditing ? 'Actualizar Cuenta' : 'Crear Cuenta',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -4306,9 +8151,10 @@ class _MainScreenState extends State<MainScreen> {
     final allCategories = categories;
     final assetCats = allCategories.where((c) => c['type'] == 'ASSET').toList();
 
-    String selectedCategory = assetCats.isNotEmpty
-        ? assetCats.first['name']
-        : 'Muebles y Decoración';
+    final selectedCategories = <String>{
+      if (assetCats.isNotEmpty) assetCats.first['name'] as String,
+    };
+    final customCategoryCtrl = TextEditingController();
     bool isShared = initialData?['household'] != null;
     final pendingAttachments = <LocalAttachmentFile>[];
 
@@ -4369,21 +8215,38 @@ class _MainScreenState extends State<MainScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    DropdownButtonFormField<String>(
-                      value: selectedCategory,
-                      decoration: const InputDecoration(
-                        labelText: 'Tipo de Bien',
-                        prefixIcon: Icon(Icons.category_outlined),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        'Tipos de bien (puedes elegir varios)',
+                        style: TextStyle(fontWeight: FontWeight.w600),
                       ),
-                      items: assetCats
-                          .map(
-                            (t) => DropdownMenuItem<String>(
-                              value: t['name'] as String,
-                              child: Text(t['name']),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (v) => setM(() => selectedCategory = v!),
+                    ),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: assetCats.map((category) {
+                        final name = category['name'] as String;
+                        return FilterChip(
+                          label: Text(name),
+                          selected: selectedCategories.contains(name),
+                          onSelected: (selected) => setM(() {
+                            if (selected) {
+                              selectedCategories.add(name);
+                            } else {
+                              selectedCategories.remove(name);
+                            }
+                          }),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: customCategoryCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Otra categoría (opcional)',
+                        prefixIcon: Icon(Icons.add_box_outlined),
+                      ),
                     ),
                     const SizedBox(height: 8),
                     if (initialData?['household'] != null)
@@ -4402,27 +8265,49 @@ class _MainScreenState extends State<MainScreen> {
                       ),
                     OutlinedButton.icon(
                       onPressed: () async {
-                        final selected = await showModalBottomSheet<List<LocalAttachmentFile>>(
-                          context: ctx,
-                          builder: (sheetCtx) => SafeArea(
-                            child: Wrap(children: [
-                              ListTile(
-                                leading: const Icon(Icons.camera_alt_outlined),
-                                title: const Text('Tomar foto'),
-                                onTap: () async => Navigator.pop(sheetCtx, await AttachmentService.takePhoto()),
+                        final selected =
+                            await showModalBottomSheet<
+                              List<LocalAttachmentFile>
+                            >(
+                              context: ctx,
+                              builder: (sheetCtx) => SafeArea(
+                                child: Wrap(
+                                  children: [
+                                    ListTile(
+                                      leading: const Icon(
+                                        Icons.camera_alt_outlined,
+                                      ),
+                                      title: const Text('Tomar foto'),
+                                      onTap: () async => Navigator.pop(
+                                        sheetCtx,
+                                        await AttachmentService.takePhoto(),
+                                      ),
+                                    ),
+                                    ListTile(
+                                      leading: const Icon(
+                                        Icons.upload_file_outlined,
+                                      ),
+                                      title: const Text(
+                                        'Elegir foto o documento',
+                                      ),
+                                      onTap: () async => Navigator.pop(
+                                        sheetCtx,
+                                        await AttachmentService.pickFiles(),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
-                              ListTile(
-                                leading: const Icon(Icons.upload_file_outlined),
-                                title: const Text('Elegir foto o documento'),
-                                onTap: () async => Navigator.pop(sheetCtx, await AttachmentService.pickFiles()),
-                              ),
-                            ]),
-                          ),
-                        );
-                        if (selected != null) setM(() => pendingAttachments.addAll(selected));
+                            );
+                        if (selected != null)
+                          setM(() => pendingAttachments.addAll(selected));
                       },
                       icon: const Icon(Icons.attach_file),
-                      label: Text(pendingAttachments.isEmpty ? 'Adjuntar foto o documento' : '${pendingAttachments.length} archivo(s) seleccionado(s)'),
+                      label: Text(
+                        pendingAttachments.isEmpty
+                            ? 'Adjuntar foto o documento'
+                            : '${pendingAttachments.length} archivo(s) seleccionado(s)',
+                      ),
                     ),
                     const SizedBox(height: 16),
                     SizedBox(
@@ -4438,15 +8323,27 @@ class _MainScreenState extends State<MainScreen> {
                         ),
                         onPressed: () async {
                           final p = double.tryParse(priceCtrl.text) ?? 0.0;
-                          if (nameCtrl.text.isNotEmpty) {
-                            final assetId = await LocalDbService.insertLocalAsset(
-                              name: nameCtrl.text.trim(),
-                              category: selectedCategory,
-                              purchasePrice: p,
-                              currentEstimatedValue: p,
-                              roomLocation: roomCtrl.text.trim(),
-                              isShared: isShared,
-                            );
+                          if (nameCtrl.text.trim().isNotEmpty &&
+                              (selectedCategories.isNotEmpty ||
+                                  customCategoryCtrl.text.trim().isNotEmpty)) {
+                            final selectedCategory =
+                                selectedCategories.isNotEmpty
+                                ? selectedCategories.first
+                                : customCategoryCtrl.text.trim();
+                            final assetId =
+                                await LocalDbService.insertLocalAsset(
+                                  name: nameCtrl.text.trim(),
+                                  category: selectedCategory,
+                                  purchasePrice: p,
+                                  currentEstimatedValue: p,
+                                  roomLocation: roomCtrl.text.trim(),
+                                  categories: selectedCategories.toList(),
+                                  customCategory:
+                                      customCategoryCtrl.text.trim().isEmpty
+                                      ? null
+                                      : customCategoryCtrl.text.trim(),
+                                  isShared: isShared,
+                                );
                             for (final file in pendingAttachments) {
                               await LocalDbService.insertLocalAttachment(
                                 entityType: 'ASSET',
@@ -4477,10 +8374,17 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   // 4. DIÁLOGO CREAR SUSCRIPCIÓN / PAGO FIJO (CON MONEDA DINÁMICA)
-  void _showSubDialog() {
-    final nameCtrl = TextEditingController();
-    final amtCtrl = TextEditingController();
-    final dayCtrl = TextEditingController(text: '1');
+  void _showSubDialog({Map<String, dynamic>? subscriptionToEdit}) {
+    final isEditing = subscriptionToEdit != null;
+    final nameCtrl = TextEditingController(
+      text: subscriptionToEdit?['name'] as String? ?? '',
+    );
+    final amtCtrl = TextEditingController(
+      text: subscriptionToEdit?['amount']?.toString() ?? '',
+    );
+    final dayCtrl = TextEditingController(
+      text: subscriptionToEdit?['dueDay']?.toString() ?? '1',
+    );
     final accounts = this.accounts;
     final expenseCategories = categories
         .where((category) => category['type'] == 'EXPENSE')
@@ -4494,15 +8398,32 @@ class _MainScreenState extends State<MainScreen> {
       return;
     }
 
-    int accId = accounts.first['id'];
-    int? categoryId = expenseCategories.isEmpty
+    int accId =
+        accounts.any(
+          (account) => account['id'] == subscriptionToEdit?['accountId'],
+        )
+        ? subscriptionToEdit!['accountId'] as int
+        : accounts.first['id'] as int;
+    int? categoryId =
+        expenseCategories.any(
+          (category) => category['id'] == subscriptionToEdit?['categoryId'],
+        )
+        ? subscriptionToEdit!['categoryId'] as int
+        : expenseCategories.isEmpty
         ? null
         : expenseCategories.first['id'] as int;
-    String selectedCurrency = 'PEN';
-    bool variableAmount = false;
-    bool autoPayment = false;
-    bool reminderEnabled = true;
-    final reminderDaysCtrl = TextEditingController(text: '5');
+    String selectedCurrency =
+        subscriptionToEdit?['currency'] as String? ?? 'PEN';
+    bool variableAmount = subscriptionToEdit?['amountType'] == 'VARIABLE';
+    bool autoPayment = (subscriptionToEdit?['autoPayment'] as int? ?? 0) == 1;
+    bool reminderEnabled =
+        (subscriptionToEdit?['reminderEnabled'] as int? ?? 1) == 1;
+    bool isShared =
+        subscriptionToEdit?['isShared'] == 1 ||
+        subscriptionToEdit?['isShared'] == true;
+    final reminderDaysCtrl = TextEditingController(
+      text: subscriptionToEdit?['reminderDaysBefore']?.toString() ?? '5',
+    );
 
     showModalBottomSheet(
       context: context,
@@ -4527,8 +8448,10 @@ class _MainScreenState extends State<MainScreen> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
-                        'Nuevo Pago Fijo o Suscripción',
+                      Text(
+                        isEditing
+                            ? 'Editar Pago Fijo o Suscripción'
+                            : 'Nuevo Pago Fijo o Suscripción',
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 18,
@@ -4546,8 +8469,16 @@ class _MainScreenState extends State<MainScreen> {
                       const SizedBox(height: 8),
                       SegmentedButton<bool>(
                         segments: const [
-                          ButtonSegment(value: false, label: Text('Monto fijo'), icon: Icon(Icons.lock_outline)),
-                          ButtonSegment(value: true, label: Text('Monto variable'), icon: Icon(Icons.tune_outlined)),
+                          ButtonSegment(
+                            value: false,
+                            label: Text('Monto fijo'),
+                            icon: Icon(Icons.lock_outline),
+                          ),
+                          ButtonSegment(
+                            value: true,
+                            label: Text('Monto variable'),
+                            icon: Icon(Icons.tune_outlined),
+                          ),
                         ],
                         selected: {variableAmount},
                         onSelectionChanged: (value) => setM(() {
@@ -4567,7 +8498,9 @@ class _MainScreenState extends State<MainScreen> {
                                     decimal: true,
                                   ),
                               decoration: InputDecoration(
-                                labelText: variableAmount ? 'Monto estimado (opcional)' : 'Monto Mensual',
+                                labelText: variableAmount
+                                    ? 'Monto estimado (opcional)'
+                                    : 'Monto Mensual',
                                 prefixIcon: Icon(Icons.attach_money),
                               ),
                             ),
@@ -4631,6 +8564,13 @@ class _MainScreenState extends State<MainScreen> {
                           if (value != null) setM(() => accId = value);
                         },
                       ),
+                      if (initialData?['household'] != null)
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Compartir con el hogar'),
+                          value: isShared,
+                          onChanged: (value) => setM(() => isShared = value),
+                        ),
                       const SizedBox(height: 8),
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
@@ -4639,50 +8579,57 @@ class _MainScreenState extends State<MainScreen> {
                           'Al abrir la app en o después del vencimiento. No realiza el cargo bancario.',
                         ),
                         value: autoPayment,
-                        onChanged: variableAmount ? null : (value) => setM(() => autoPayment = value),
+                        onChanged: variableAmount
+                            ? null
+                            : (value) => setM(() => autoPayment = value),
                       ),
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
                         title: const Text('Avisarme antes del vencimiento'),
-                        subtitle: const Text('Recibirás un recordatorio sin registrar ni descontar el pago.'),
+                        subtitle: const Text(
+                          'Recibirás un recordatorio sin registrar ni descontar el pago.',
+                        ),
                         value: reminderEnabled,
-                        onChanged: (value) => setM(() => reminderEnabled = value),
+                        onChanged: (value) =>
+                            setM(() => reminderEnabled = value),
                       ),
                       if (reminderEnabled)
                         TextField(
                           controller: reminderDaysCtrl,
                           keyboardType: TextInputType.number,
                           decoration: const InputDecoration(
-                            labelText: 'Avisar con cuántos días de anticipación',
-                            prefixIcon: Icon(Icons.notifications_active_outlined),
+                            labelText:
+                                'Avisar con cuántos días de anticipación',
+                            prefixIcon: Icon(
+                              Icons.notifications_active_outlined,
+                            ),
                             suffixText: 'días',
                           ),
                         ),
-                      if (autoPayment || variableAmount) ...[
-                        DropdownButtonFormField<int>(
-                          initialValue: categoryId,
-                          decoration: InputDecoration(
-                            labelText: variableAmount ? 'Categoría del gasto' : 'Categoría del gasto automático',
-                            prefixIcon: Icon(Icons.category_outlined),
-                          ),
-                          items: expenseCategories
-                              .map(
-                                (category) => DropdownMenuItem<int>(
-                                  value: category['id'] as int,
-                                  child: Text(category['name'] as String),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (value) {
-                            setM(() => categoryId = value);
-                          },
+                      DropdownButtonFormField<int>(
+                        initialValue: categoryId,
+                        decoration: const InputDecoration(
+                          labelText: 'Categoría del gasto',
+                          prefixIcon: Icon(Icons.category_outlined),
                         ),
-                        const SizedBox(height: 8),
+                        items: expenseCategories
+                            .map(
+                              (category) => DropdownMenuItem<int>(
+                                value: category['id'] as int,
+                                child: Text(category['name'] as String),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: (value) {
+                          setM(() => categoryId = value);
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      if (autoPayment)
                         const Text(
                           'La notificación del vencimiento depende del permiso del sistema. Los vencimientos pendientes se registrarán al abrir la app.',
                           style: TextStyle(fontSize: 12, color: Colors.grey),
                         ),
-                      ],
                       const SizedBox(height: 16),
                       SizedBox(
                         width: double.infinity,
@@ -4695,31 +8642,57 @@ class _MainScreenState extends State<MainScreen> {
                           onPressed: () async {
                             final amount = double.tryParse(amtCtrl.text) ?? 0.0;
                             final dueDay = int.tryParse(dayCtrl.text);
-                            final reminderDays = int.tryParse(reminderDaysCtrl.text) ?? 5;
+                            final reminderDays =
+                                int.tryParse(reminderDaysCtrl.text) ?? 5;
                             if (nameCtrl.text.trim().isEmpty ||
                                 (!variableAmount && amount <= 0) ||
                                 dueDay == null ||
                                 dueDay < 1 ||
                                 dueDay > 31 ||
-                                (reminderEnabled && (reminderDays < 0 || reminderDays > 30)) ||
-                                ((autoPayment || variableAmount) && categoryId == null) ||
+                                (reminderEnabled &&
+                                    (reminderDays < 0 || reminderDays > 30)) ||
+                                ((autoPayment || variableAmount) &&
+                                    categoryId == null) ||
                                 (variableAmount && autoPayment)) {
                               ScaffoldMessenger.of(context).showSnackBar(
                                 const SnackBar(
                                   content: Text(
-                                    'Completa el nombre, monto, vencimiento (1–31) y categoría del gasto automático.',
+                                    'Completa el nombre, monto y vencimiento; revisa también la categoría y los días de recordatorio.',
                                   ),
                                 ),
                               );
                               return;
                             }
 
-                            final selectedCategory = (autoPayment || variableAmount)
-                                ? expenseCategories.firstWhere(
+                            final selectedCategory = categoryId == null
+                                ? null
+                                : expenseCategories.firstWhere(
                                     (category) => category['id'] == categoryId,
-                                  )
-                                : null;
-                            final nextAutomaticDate = (autoPayment || reminderEnabled)
+                                  );
+                            final selectedAccount = accounts.firstWhere(
+                              (account) => account['id'] == accId,
+                            );
+                            if (autoPayment &&
+                                !ExchangeRateService.accountSupportsCurrency(
+                                  accountCurrency:
+                                      selectedAccount['currency'] as String? ??
+                                      'PEN',
+                                  transactionCurrency: selectedCurrency,
+                                  multiCurrency:
+                                      selectedAccount['multiCurrency'] == 1 ||
+                                      selectedAccount['multiCurrency'] == true,
+                                )) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'La cuenta vinculada no admite la moneda de este pago automático. Activa multidivisa para usar PEN y USD.',
+                                  ),
+                                ),
+                              );
+                              return;
+                            }
+                            final nextAutomaticDate =
+                                (autoPayment || reminderEnabled)
                                 ? AutomaticPaymentSchedule.formatDate(
                                     AutomaticPaymentSchedule.firstDueDateOnOrAfter(
                                       DateTime.now(),
@@ -4730,34 +8703,57 @@ class _MainScreenState extends State<MainScreen> {
                             final permission = (autoPayment || reminderEnabled)
                                 ? await _requestPaymentNotificationPermission()
                                 : null;
-                            await LocalDbService.insertLocalSubscription(
-                              name: nameCtrl.text.trim(),
-                              amount: amount,
-                              amountType: variableAmount ? 'VARIABLE' : 'FIXED',
-                              currency: selectedCurrency,
-                              dueDay: dueDay,
-                              accountId: accId,
-                              accountName:
-                                  accounts.firstWhere(
-                                        (account) => account['id'] == accId,
-                                      )['name']
-                                      as String,
-                              isShared: initialData?['household'] != null,
-                              autoPayment: autoPayment,
-                              categoryId: selectedCategory?['id'] as int?,
-                              categoryName:
-                                  selectedCategory?['name'] as String?,
-                              nextAutomaticDate: nextAutomaticDate,
-                              reminderEnabled: reminderEnabled,
-                              reminderDaysBefore: reminderDays,
-                            );
+                            final accountName =
+                                selectedAccount['name'] as String;
+                            if (isEditing) {
+                              await LocalDbService.updateLocalSubscription(
+                                id: subscriptionToEdit['id'] as int,
+                                name: nameCtrl.text.trim(),
+                                amount: amount,
+                                amountType: variableAmount
+                                    ? 'VARIABLE'
+                                    : 'FIXED',
+                                currency: selectedCurrency,
+                                dueDay: dueDay,
+                                accountId: accId,
+                                accountName: accountName,
+                                isShared: isShared,
+                                autoPayment: autoPayment,
+                                categoryId: selectedCategory?['id'] as int?,
+                                categoryName:
+                                    selectedCategory?['name'] as String?,
+                                nextAutomaticDate: nextAutomaticDate,
+                                reminderEnabled: reminderEnabled,
+                                reminderDaysBefore: reminderDays,
+                              );
+                            } else {
+                              await LocalDbService.insertLocalSubscription(
+                                name: nameCtrl.text.trim(),
+                                amount: amount,
+                                amountType: variableAmount
+                                    ? 'VARIABLE'
+                                    : 'FIXED',
+                                currency: selectedCurrency,
+                                dueDay: dueDay,
+                                accountId: accId,
+                                accountName: accountName,
+                                isShared: isShared,
+                                autoPayment: autoPayment,
+                                categoryId: selectedCategory?['id'] as int?,
+                                categoryName:
+                                    selectedCategory?['name'] as String?,
+                                nextAutomaticDate: nextAutomaticDate,
+                                reminderEnabled: reminderEnabled,
+                                reminderDaysBefore: reminderDays,
+                              );
+                            }
                             if (!mounted || !ctx.mounted) return;
                             Navigator.pop(ctx);
                             await loadLocalData();
                             _showNotificationPermissionWarning(permission);
                           },
-                          child: const Text(
-                            'Guardar Pago Fijo',
+                          child: Text(
+                            isEditing ? 'Guardar cambios' : 'Guardar Pago Fijo',
                             style: TextStyle(fontWeight: FontWeight.bold),
                           ),
                         ),
@@ -4778,16 +8774,20 @@ class _MainScreenState extends State<MainScreen> {
         .where((category) => category['type'] == 'EXPENSE')
         .toList();
     var autoPayment = (subscription['autoPayment'] as int? ?? 0) == 1;
-    var variableAmount = (subscription['amountType'] as String? ?? 'FIXED') == 'VARIABLE';
+    var variableAmount =
+        (subscription['amountType'] as String? ?? 'FIXED') == 'VARIABLE';
     var reminderEnabled = (subscription['reminderEnabled'] as int? ?? 1) == 1;
     final reminderDaysCtrl = TextEditingController(
       text: '${subscription['reminderDaysBefore'] ?? 5}',
     );
     int? categoryId =
-        subscription['categoryId'] as int? ??
-        (expenseCategories.isEmpty
-            ? null
-            : expenseCategories.first['id'] as int);
+        expenseCategories.any(
+          (category) => category['id'] == subscription['categoryId'],
+        )
+        ? subscription['categoryId'] as int
+        : expenseCategories.isEmpty
+        ? null
+        : expenseCategories.first['id'] as int;
 
     showModalBottomSheet<void>(
       context: context,
@@ -4812,8 +8812,16 @@ class _MainScreenState extends State<MainScreen> {
                   ),
                   SegmentedButton<bool>(
                     segments: const [
-                      ButtonSegment(value: false, label: Text('Monto fijo'), icon: Icon(Icons.lock_outline)),
-                      ButtonSegment(value: true, label: Text('Monto variable'), icon: Icon(Icons.tune_outlined)),
+                      ButtonSegment(
+                        value: false,
+                        label: Text('Monto fijo'),
+                        icon: Icon(Icons.lock_outline),
+                      ),
+                      ButtonSegment(
+                        value: true,
+                        label: Text('Monto variable'),
+                        icon: Icon(Icons.tune_outlined),
+                      ),
                     ],
                     selected: {variableAmount},
                     onSelectionChanged: (value) => setM(() {
@@ -4834,7 +8842,9 @@ class _MainScreenState extends State<MainScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Avisarme antes del vencimiento'),
-                    subtitle: const Text('Recibirás un recordatorio sin registrar ni descontar el pago.'),
+                    subtitle: const Text(
+                      'Recibirás un recordatorio sin registrar ni descontar el pago.',
+                    ),
                     value: reminderEnabled,
                     onChanged: (value) => setM(() => reminderEnabled = value),
                   ),
@@ -4848,25 +8858,25 @@ class _MainScreenState extends State<MainScreen> {
                         suffixText: 'días',
                       ),
                     ),
-                  if (autoPayment) ...[
-                    DropdownButtonFormField<int>(
-                      initialValue: categoryId,
-                      decoration: const InputDecoration(
-                        labelText: 'Categoría del gasto automático',
-                        prefixIcon: Icon(Icons.category_outlined),
-                      ),
-                      items: expenseCategories
-                          .map(
-                            (category) => DropdownMenuItem<int>(
-                              value: category['id'] as int,
-                              child: Text(category['name'] as String),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (value) {
-                        setM(() => categoryId = value);
-                      },
+                  DropdownButtonFormField<int>(
+                    initialValue: categoryId,
+                    decoration: const InputDecoration(
+                      labelText: 'Categoría del gasto',
+                      prefixIcon: Icon(Icons.category_outlined),
                     ),
+                    items: expenseCategories
+                        .map(
+                          (category) => DropdownMenuItem<int>(
+                            value: category['id'] as int,
+                            child: Text(category['name'] as String),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (value) {
+                      setM(() => categoryId = value);
+                    },
+                  ),
+                  if (autoPayment) ...[
                     const SizedBox(height: 8),
                     const Text(
                       'Al activarlo, el primer gasto será en el próximo vencimiento. Si la app no se abre durante varios meses, registrará todos los vencimientos pendientes. No realiza el cargo bancario; la configuración automática queda guardada en este dispositivo.',
@@ -4888,18 +8898,58 @@ class _MainScreenState extends State<MainScreen> {
                           );
                           return;
                         }
-                        final selectedCategory = autoPayment
-                            ? expenseCategories.firstWhere(
-                                (category) => category['id'] == categoryId,
-                              )
-                            : null;
-                        final reminderDays = int.tryParse(reminderDaysCtrl.text) ?? 5;
-                        if (reminderEnabled && (reminderDays < 0 || reminderDays > 30)) {
-                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Los días de anticipación deben estar entre 0 y 30.')));
+                        final linkedAccount = accounts
+                            .cast<Map<String, dynamic>>()
+                            .firstWhere(
+                              (account) =>
+                                  account['id'] == subscription['accountId'],
+                            );
+                        if (autoPayment &&
+                            !ExchangeRateService.accountSupportsCurrency(
+                              accountCurrency:
+                                  linkedAccount['currency'] as String? ?? 'PEN',
+                              transactionCurrency:
+                                  subscription['currency'] as String? ?? 'PEN',
+                              multiCurrency:
+                                  linkedAccount['multiCurrency'] == 1 ||
+                                  linkedAccount['multiCurrency'] == true,
+                            )) {
+                          ScaffoldMessenger.of(ctx).showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'La cuenta vinculada no admite la moneda de este pago automático. Activa multidivisa para usar PEN y USD.',
+                              ),
+                            ),
+                          );
                           return;
                         }
-                        final nextAutomaticDate = (autoPayment || reminderEnabled)
-                            ? (subscription['nextAutomaticDate'] as String? ?? AutomaticPaymentSchedule.formatDate(AutomaticPaymentSchedule.firstDueDateOnOrAfter(DateTime.now(), subscription['dueDay'] as int)))
+                        final selectedCategory = categoryId == null
+                            ? null
+                            : expenseCategories.firstWhere(
+                                (category) => category['id'] == categoryId,
+                              );
+                        final reminderDays =
+                            int.tryParse(reminderDaysCtrl.text) ?? 5;
+                        if (reminderEnabled &&
+                            (reminderDays < 0 || reminderDays > 30)) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'Los días de anticipación deben estar entre 0 y 30.',
+                              ),
+                            ),
+                          );
+                          return;
+                        }
+                        final nextAutomaticDate =
+                            (autoPayment || reminderEnabled)
+                            ? (subscription['nextAutomaticDate'] as String? ??
+                                  AutomaticPaymentSchedule.formatDate(
+                                    AutomaticPaymentSchedule.firstDueDateOnOrAfter(
+                                      DateTime.now(),
+                                      subscription['dueDay'] as int,
+                                    ),
+                                  ))
                             : null;
                         final permission = (autoPayment || reminderEnabled)
                             ? await _requestPaymentNotificationPermission()
@@ -4958,6 +9008,21 @@ class _MainScreenState extends State<MainScreen> {
     final nameCtrl = TextEditingController();
     final targetCtrl = TextEditingController();
     final savedCtrl = TextEditingController(text: '0.00');
+    final savingsAccounts = accounts.where((account) {
+      final type = (account['type'] as String? ?? '').toLowerCase();
+      return type.contains('ahorro') ||
+          type.contains('alcanc') ||
+          type.contains('billetera') ||
+          type.contains('digital');
+    }).toList();
+    final availableAccounts = savingsAccounts.isNotEmpty
+        ? savingsAccounts
+        : accounts.where((account) {
+            return !(account['type'] as String? ?? '').toLowerCase().contains(
+              'crédito',
+            );
+          }).toList();
+    final selectedAccountIds = <int>{};
     String selectedCurrency = 'PEN';
 
     showModalBottomSheet(
@@ -5036,14 +9101,92 @@ class _MainScreenState extends State<MainScreen> {
                                 child: Text('EUR (€)'),
                               ),
                             ],
-                            onChanged: (v) => setM(() => selectedCurrency = v!),
+                            onChanged: (v) => setM(() {
+                              selectedCurrency = v!;
+                              selectedAccountIds.removeWhere((id) {
+                                final account = availableAccounts.firstWhere(
+                                  (item) => item['id'] == id,
+                                );
+                                return (account['currency'] as String? ??
+                                        'PEN') !=
+                                    selectedCurrency;
+                              });
+                              savedCtrl.text = selectedAccountIds.isEmpty
+                                  ? '0.00'
+                                  : availableAccounts
+                                        .where(
+                                          (account) => selectedAccountIds
+                                              .contains(account['id']),
+                                        )
+                                        .fold<num>(
+                                          0,
+                                          (total, account) =>
+                                              total +
+                                              (account['balance'] as num? ?? 0),
+                                        )
+                                        .toStringAsFixed(2);
+                            }),
                           ),
                         ),
                       ],
                     ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Cuentas de ahorro o alcancías digitales vinculadas',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    if (availableAccounts.isEmpty)
+                      const Text(
+                        'Crea primero una cuenta de ahorro o billetera digital.',
+                        style: TextStyle(color: Colors.grey, fontSize: 12),
+                      )
+                    else
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: availableAccounts
+                            .where(
+                              (account) =>
+                                  (account['currency'] as String? ?? 'PEN') ==
+                                  selectedCurrency,
+                            )
+                            .map((account) {
+                              final id = account['id'] as int;
+                              return FilterChip(
+                                label: Text(account['name'] as String),
+                                selected: selectedAccountIds.contains(id),
+                                onSelected: (selected) => setM(() {
+                                  if (selected) {
+                                    selectedAccountIds.add(id);
+                                  } else {
+                                    selectedAccountIds.remove(id);
+                                  }
+                                  savedCtrl.text = selectedAccountIds.isEmpty
+                                      ? '0.00'
+                                      : availableAccounts
+                                            .where(
+                                              (item) => selectedAccountIds
+                                                  .contains(item['id']),
+                                            )
+                                            .fold<num>(
+                                              0,
+                                              (total, item) =>
+                                                  total +
+                                                  (item['balance'] as num? ??
+                                                      0),
+                                            )
+                                            .toStringAsFixed(2);
+                                }),
+                              );
+                            })
+                            .toList(),
+                      ),
+                    const SizedBox(height: 8),
                     const SizedBox(height: 8),
                     TextField(
                       controller: savedCtrl,
+                      readOnly: selectedAccountIds.isNotEmpty,
                       keyboardType: const TextInputType.numberWithOptions(
                         decimal: true,
                       ),
@@ -5071,6 +9214,7 @@ class _MainScreenState extends State<MainScreen> {
                               currentSavedAmount: s,
                               currency: selectedCurrency,
                               isShared: initialData?['household'] != null,
+                              accountIds: selectedAccountIds.toList(),
                             );
                             Navigator.pop(ctx);
                             await loadLocalData();
@@ -5380,6 +9524,10 @@ class _MainScreenState extends State<MainScreen> {
                           value: 'EXPENSE',
                           label: Text('- Gastos'),
                         ),
+                        ButtonSegment(
+                          value: 'REIMBURSEMENT',
+                          label: Text('Reembolsos'),
+                        ),
                       ],
                       selected: {currentType},
                       onSelectionChanged: (s) =>
@@ -5574,7 +9722,8 @@ class _MainScreenState extends State<MainScreen> {
                         ),
                         const SizedBox(height: 14),
                         DropdownButtonFormField<String>(
-                          value: profile['activeMemberId'] as String? ?? ownerId,
+                          value:
+                              profile['activeMemberId'] as String? ?? ownerId,
                           decoration: const InputDecoration(
                             labelText: 'Persona activa en este dispositivo',
                             prefixIcon: Icon(Icons.verified_user_outlined),

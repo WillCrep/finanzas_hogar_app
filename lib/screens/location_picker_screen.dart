@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -36,10 +37,15 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
   LatLng _center = _fallback;
   String _name = '';
   String _address = '';
+  bool _hasSelectedPoint = false;
   bool _isSearching = false;
   bool _isLocating = false;
+  bool _isResolvingAddress = false;
   String? _error;
   List<Map<String, dynamic>> _results = [];
+  Timer? _reverseGeocodeTimer;
+  DateTime? _lastReverseGeocodeRequestAt;
+  int _reverseGeocodeRequestId = 0;
 
   @override
   void initState() {
@@ -49,6 +55,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
       _center = LatLng(initial.latitude, initial.longitude);
       _name = initial.name;
       _address = initial.address;
+      _hasSelectedPoint = true;
       _searchController.text = initial.name;
     } else {
       _useCurrentLocation(silent: true);
@@ -57,6 +64,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
 
   @override
   void dispose() {
+    _reverseGeocodeTimer?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -80,11 +88,24 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
         throw StateError('No se concedió permiso para acceder a la ubicación.');
       }
       final position = await Geolocator.getCurrentPosition();
+      if (!mounted) return;
       final point = LatLng(position.latitude, position.longitude);
       _moveTo(point);
-      await _reverseGeocode(point);
+      _reverseGeocodeTimer?.cancel();
+      final requestId = ++_reverseGeocodeRequestId;
+      setState(() {
+        _name = '';
+        _address = '';
+        _hasSelectedPoint = true;
+        _isResolvingAddress = true;
+      });
+      await _reverseGeocode(point, requestId);
     } catch (error) {
-      if (!silent && mounted) setState(() => _error = error.toString().replaceFirst('Bad state: ', ''));
+      if (!silent && mounted) {
+        setState(
+          () => _error = error.toString().replaceFirst('Bad state: ', ''),
+        );
+      }
     } finally {
       if (mounted) setState(() => _isLocating = false);
     }
@@ -126,7 +147,38 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
     }
   }
 
-  Future<void> _reverseGeocode(LatLng point) async {
+  void _scheduleReverseGeocode(LatLng point) {
+    final requestId = ++_reverseGeocodeRequestId;
+    _hasSelectedPoint = true;
+    _reverseGeocodeTimer?.cancel();
+    if (!_isResolvingAddress ||
+        _name.isNotEmpty ||
+        _address.isNotEmpty ||
+        _error != null) {
+      setState(() {
+        _name = '';
+        _address = '';
+        _isResolvingAddress = true;
+        _error = null;
+      });
+    }
+    _reverseGeocodeTimer = Timer(const Duration(milliseconds: 1100), () {
+      unawaited(_reverseGeocode(point, requestId));
+    });
+  }
+
+  Future<void> _reverseGeocode(LatLng point, int requestId) async {
+    final lastRequestAt = _lastReverseGeocodeRequestAt;
+    if (lastRequestAt != null) {
+      final wait =
+          const Duration(milliseconds: 1100) -
+          DateTime.now().difference(lastRequestAt);
+      if (wait > Duration.zero) {
+        await Future<void>.delayed(wait);
+      }
+    }
+    if (!mounted || requestId != _reverseGeocodeRequestId) return;
+    _lastReverseGeocodeRequestAt = DateTime.now();
     try {
       final uri = Uri.https('nominatim.openstreetmap.org', '/reverse', {
         'lat': '${point.latitude}',
@@ -136,18 +188,31 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
         'addressdetails': '1',
         'accept-language': 'es',
       });
-      final response = await http.get(uri, headers: const {
-        'User-Agent': 'FinanzasHogar/1.0 (selector de ubicaciones)',
-      });
-      if (response.statusCode != 200) return;
+      final response = await http.get(
+        uri,
+        headers: const {
+          'User-Agent': 'FinanzasHogar/1.0 (selector de ubicaciones)',
+        },
+      );
+      if (response.statusCode != 200) {
+        throw StateError('No se pudo obtener la dirección del punto.');
+      }
       final data = jsonDecode(response.body) as Map<String, dynamic>;
-      if (!mounted) return;
+      if (!mounted || requestId != _reverseGeocodeRequestId) return;
       setState(() {
         _name = (data['name'] as String?)?.trim() ?? '';
         _address = (data['display_name'] as String?)?.trim() ?? '';
       });
-    } catch (_) {
-      // El punto sigue siendo válido aunque no se pueda resolver la dirección.
+    } catch (error) {
+      if (mounted && requestId == _reverseGeocodeRequestId) {
+        setState(() {
+          _error = error.toString().replaceFirst('Bad state: ', '');
+        });
+      }
+    } finally {
+      if (mounted && requestId == _reverseGeocodeRequestId) {
+        setState(() => _isResolvingAddress = false);
+      }
     }
   }
 
@@ -158,13 +223,19 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
     final point = LatLng(lat, lon);
     _name = (result['name'] as String?)?.trim() ?? '';
     _address = (result['display_name'] as String?)?.trim() ?? '';
+    _hasSelectedPoint = true;
+    _reverseGeocodeTimer?.cancel();
+    _reverseGeocodeRequestId++;
+    _isResolvingAddress = false;
     _results = [];
     _moveTo(point);
     setState(() {});
   }
 
   void _confirm() {
-    if (_address.trim().isEmpty && _name.trim().isEmpty) {
+    if (!_hasSelectedPoint &&
+        _address.trim().isEmpty &&
+        _name.trim().isEmpty) {
       setState(() => _error = 'Busca un lugar o mueve el mapa hasta el punto deseado.');
       return;
     }
@@ -216,8 +287,13 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
                     options: MapOptions(
                       initialCenter: _center,
                       initialZoom: 14,
-                      onPositionChanged: (position, _) {
-                        _center = position.center;
+                      onPositionChanged: (position, hasGesture) {
+                        final point = position.center;
+                        if (point.latitude != _center.latitude ||
+                            point.longitude != _center.longitude) {
+                          _center = point;
+                          if (hasGesture) _scheduleReverseGeocode(point);
+                        }
                       },
                     ),
                     children: [
@@ -273,9 +349,14 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
               child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                 if (_name.isNotEmpty) Text(_name, style: const TextStyle(fontWeight: FontWeight.bold)),
+                if (_isResolvingAddress) const Text('Buscando dirección…', style: TextStyle(color: Colors.grey)),
                 if (_address.isNotEmpty) Text(_address, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.grey)),
                 const SizedBox(height: 8),
-                FilledButton.icon(onPressed: _confirm, icon: const Icon(Icons.check), label: const Text('Usar este lugar')),
+                FilledButton.icon(
+                    onPressed: _isResolvingAddress ? null : _confirm,
+                    icon: const Icon(Icons.check),
+                    label: const Text('Usar este lugar'),
+                ),
               ]),
             ),
           ],
