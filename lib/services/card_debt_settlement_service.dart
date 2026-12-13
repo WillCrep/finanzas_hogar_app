@@ -27,26 +27,35 @@ class CardDebtSettlementService {
     required DateTime throughDate,
     required Iterable<Map<String, dynamic>> transactions,
   }) {
-    final cutoffDate = throughDate.toIso8601String().split('T').first;
+    final cutoffDay = DateTime(
+      throughDate.year,
+      throughDate.month,
+      throughDate.day,
+    );
     final cardTransactions =
-        transactions
-            .where(
-              (tx) =>
-                  tx['accountId'] == accountId &&
-                  (tx['currency'] as String? ?? 'PEN').toUpperCase() ==
-                      currency.toUpperCase() &&
-                  (tx['date'] as String? ?? '').compareTo(cutoffDate) <= 0,
-            )
-            .toList()
-          ..sort((first, second) {
-            final dateComparison = (first['date'] as String? ?? '').compareTo(
-              second['date'] as String? ?? '',
-            );
-            if (dateComparison != 0) return dateComparison;
-            return ((first['id'] as num?)?.toInt() ?? 0).compareTo(
-              (second['id'] as num?)?.toInt() ?? 0,
-            );
-          });
+        transactions.where((tx) {
+          final transactionDate = DateTime.tryParse(
+            tx['date'] as String? ?? '',
+          );
+          if (transactionDate == null) return false;
+          final transactionDay = DateTime(
+            transactionDate.year,
+            transactionDate.month,
+            transactionDate.day,
+          );
+          return tx['accountId'] == accountId &&
+              (tx['currency'] as String? ?? 'PEN').toUpperCase() ==
+                  currency.toUpperCase() &&
+              !transactionDay.isAfter(cutoffDay);
+        }).toList()..sort((first, second) {
+          final dateComparison = (first['date'] as String? ?? '').compareTo(
+            second['date'] as String? ?? '',
+          );
+          if (dateComparison != 0) return dateComparison;
+          return ((first['id'] as num?)?.toInt() ?? 0).compareTo(
+            (second['id'] as num?)?.toInt() ?? 0,
+          );
+        });
 
     var balance = 0.0;
     Map<String, dynamic>? latestFullPayment;

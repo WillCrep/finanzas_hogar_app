@@ -5,8 +5,10 @@ import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:intl/intl.dart';
+import 'package:speech_to_text/speech_to_text.dart';
 import '../services/api_service.dart';
 import '../services/ai_financial_assistant_service.dart';
+import '../services/voice_transaction_service.dart';
 import '../services/local_db_service.dart';
 import '../services/financial_summary_service.dart';
 import '../services/automatic_payment_schedule.dart';
@@ -21,11 +23,35 @@ import 'dart:io';
 import '../theme/app_theme.dart';
 import '../widgets/animated_bank_card.dart';
 import '../widgets/animated_kpi_card.dart';
-import '../widgets/animated_transaction_tile.dart';
 import '../widgets/financial_charts_section.dart';
+import '../widgets/category_icon.dart';
+import '../widgets/transaction_history_list.dart';
 import 'ai_assistant_screen.dart';
 import 'location_picker_screen.dart';
 import 'account_detail_screen.dart';
+import 'transaction_history_screen.dart';
+
+Widget _categoryIconWidget(
+  Map<String, dynamic> category, {
+  double size = 18,
+  Color? color,
+}) => buildCategoryIcon(category, size: size, color: color);
+
+Color _categoryAccent(String type) => switch (type) {
+  'INCOME' => AppColors.pastelMint,
+  'ASSET' => AppColors.pastelSky,
+  _ => AppColors.pastelCoral,
+};
+
+String _formatTransactionDate(Object? value) {
+  final rawDate = value as String? ?? '';
+  final date = DateTime.tryParse(rawDate);
+  if (date == null) return rawDate;
+  final format = rawDate.contains('T') || rawDate.contains(' ')
+      ? 'dd/MM/yyyy HH:mm'
+      : 'dd/MM/yyyy';
+  return DateFormat(format, 'es_PE').format(date);
+}
 
 class MainScreen extends StatefulWidget {
   final String? quickAction;
@@ -73,7 +99,6 @@ class _MainScreenState extends State<MainScreen> {
   String currentType = '';
   int? filterAccountId;
   int? filterCategoryId;
-  bool showAllDashboardTransactions = false;
 
   @override
   void initState() {
@@ -383,12 +408,9 @@ class _MainScreenState extends State<MainScreen> {
                                     : category?.isNotEmpty == true
                                     ? category!
                                     : 'Gasto';
-                                final date = DateTime.tryParse(
-                                  expense['date'] as String? ?? '',
+                                final dateLabel = _formatTransactionDate(
+                                  expense['date'],
                                 );
-                                final dateLabel = date == null
-                                    ? expense['date'] as String? ?? ''
-                                    : DateFormat('dd/MM/yyyy').format(date);
                                 final currency =
                                     expense['currency'] as String? ?? 'PEN';
                                 final subtitleParts = [
@@ -966,7 +988,10 @@ class _MainScreenState extends State<MainScreen> {
                     );
                   },
                 ),
-                _transactionDetailRow('Fecha', transaction['date']),
+                _transactionDetailRow(
+                  'Fecha',
+                  _formatTransactionDate(transaction['date']),
+                ),
                 _transactionDetailRow(
                   'Tipo',
                   isReimbursement
@@ -1936,9 +1961,10 @@ class _MainScreenState extends State<MainScreen> {
         filterCategoryId != null ||
         currentType.isNotEmpty ||
         _searchCtrl.text.isNotEmpty;
-    final dashboardTransactions = showAllDashboardTransactions
-        ? transactions
-        : transactions.take(8).toList();
+    final dashboardTransactions = transactions
+        .take(8)
+        .cast<Map<String, dynamic>>()
+        .toList();
 
     return ListView(
       padding: EdgeInsets.symmetric(horizontal: isWide ? 28 : 16, vertical: 16),
@@ -2180,13 +2206,8 @@ class _MainScreenState extends State<MainScreen> {
             ),
             if (transactions.length > 8)
               TextButton(
-                onPressed: () => setState(
-                  () => showAllDashboardTransactions =
-                      !showAllDashboardTransactions,
-                ),
-                child: Text(
-                  showAllDashboardTransactions ? 'Ver menos' : 'Ver todos',
-                ),
+                onPressed: _showAllTransactions,
+                child: const Text('Ver todos'),
               ),
             DropdownButton<String>(
               value: currentScope,
@@ -2222,25 +2243,34 @@ class _MainScreenState extends State<MainScreen> {
             ),
           )
         else ...[
-          ...List.generate(dashboardTransactions.length, (idx) {
-            final transaction =
-                dashboardTransactions[idx] as Map<String, dynamic>;
-            final account = accounts.cast<Map<String, dynamic>?>().firstWhere(
-              (item) => item?['id'] == transaction['accountId'],
-              orElse: () => null,
-            );
-            return AnimatedTransactionTile(
-              transaction: transaction,
-              accountCurrency:
-                  account?['currency'] as String? ??
-                  transaction['currency'] as String? ??
-                  'PEN',
-              index: idx,
-              onTap: () => _showTransactionDetail(transaction),
-            );
-          }),
+          TransactionHistoryList(
+            transactions: dashboardTransactions,
+            categories: categories.cast<Map<String, dynamic>>(),
+            accountCurrencies: {
+              for (final account in accounts.cast<Map<String, dynamic>>())
+                account['id'] as int: account['currency'] as String? ?? 'PEN',
+            },
+            onTransactionTap: _showTransactionDetail,
+          ),
         ],
       ],
+    );
+  }
+
+  void _showAllTransactions() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => TransactionHistoryScreen(
+          transactions: transactions.cast<Map<String, dynamic>>(),
+          categories: categories.cast<Map<String, dynamic>>(),
+          accounts: accounts.cast<Map<String, dynamic>>(),
+          accountCurrencies: {
+            for (final account in accounts.cast<Map<String, dynamic>>())
+              account['id'] as int: account['currency'] as String? ?? 'PEN',
+          },
+          onTransactionTap: _showTransactionDetail,
+        ),
+      ),
     );
   }
 
@@ -2771,7 +2801,7 @@ class _MainScreenState extends State<MainScreen> {
     String currency,
   ) {
     final periodStart = CardPaymentSchedule.periodStart(cutoff);
-    final cutoffDate = cutoff.toIso8601String().split('T')[0];
+    final cutoffDay = DateTime(cutoff.year, cutoff.month, cutoff.day);
     final account = accounts.cast<Map<String, dynamic>?>().firstWhere(
       (item) => item?['id'] == accountId,
       orElse: () => null,
@@ -2780,8 +2810,17 @@ class _MainScreenState extends State<MainScreen> {
     for (final tx in allTransactions.where(
       (transaction) => transaction['accountId'] == accountId,
     )) {
+      final transactionDate = DateTime.tryParse(tx['date'] as String? ?? '');
+      final transactionDay = transactionDate == null
+          ? null
+          : DateTime(
+              transactionDate.year,
+              transactionDate.month,
+              transactionDate.day,
+            );
       if (tx['type'] != 'EXPENSE' ||
-          ((tx['date'] as String?)?.compareTo(cutoffDate) ?? 1) > 0) {
+          transactionDay == null ||
+          transactionDay.isAfter(cutoffDay)) {
         continue;
       }
       final planId = tx['installmentPlanId'] as String?;
@@ -4601,7 +4640,7 @@ class _MainScreenState extends State<MainScreen> {
               child: ListTile(
                 onTap: () => _showSubDialog(subscriptionToEdit: item),
                 leading: CircleAvatar(
-                  backgroundColor: AppColors.pastelHoney.withOpacity(0.2),
+                  backgroundColor: AppColors.pastelHoney.withValues(alpha: 0.2),
                   child: const Icon(
                     Icons.calendar_month,
                     color: AppColors.pastelHoney,
@@ -5546,6 +5585,11 @@ class _MainScreenState extends State<MainScreen> {
           ],
         ),
         const SizedBox(height: 16),
+        Text(
+          'Toca una categoría para cambiar su emoji.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 12),
 
         // 1. Ingresos
         const Row(
@@ -5568,9 +5612,19 @@ class _MainScreenState extends State<MainScreen> {
           runSpacing: 8,
           children: incomeCats
               .map(
-                (c) => Chip(
+                (c) => InputChip(
+                  avatar: _categoryIconWidget(
+                    Map<String, dynamic>.from(c as Map),
+                    color: AppColors.pastelMint,
+                    size: 18,
+                  ),
                   backgroundColor: AppColors.pastelMint.withOpacity(0.15),
-                  onDeleted: () => _confirmDeleteCategory(c),
+                  onPressed: () => _showCategoryIconDialog(
+                    Map<String, dynamic>.from(c as Map),
+                  ),
+                  onDeleted: () => _confirmDeleteCategory(
+                    Map<String, dynamic>.from(c as Map),
+                  ),
                   side: BorderSide(
                     color: AppColors.pastelMint.withOpacity(0.35),
                   ),
@@ -5612,9 +5666,19 @@ class _MainScreenState extends State<MainScreen> {
           runSpacing: 8,
           children: expenseCats
               .map(
-                (c) => Chip(
+                (c) => InputChip(
+                  avatar: _categoryIconWidget(
+                    Map<String, dynamic>.from(c as Map),
+                    color: AppColors.pastelCoral,
+                    size: 18,
+                  ),
                   backgroundColor: AppColors.pastelCoral.withOpacity(0.15),
-                  onDeleted: () => _confirmDeleteCategory(c),
+                  onPressed: () => _showCategoryIconDialog(
+                    Map<String, dynamic>.from(c as Map),
+                  ),
+                  onDeleted: () => _confirmDeleteCategory(
+                    Map<String, dynamic>.from(c as Map),
+                  ),
                   side: BorderSide(
                     color: AppColors.pastelCoral.withOpacity(0.35),
                   ),
@@ -5652,9 +5716,19 @@ class _MainScreenState extends State<MainScreen> {
           runSpacing: 8,
           children: assetCats
               .map(
-                (c) => Chip(
+                (c) => InputChip(
+                  avatar: _categoryIconWidget(
+                    Map<String, dynamic>.from(c as Map),
+                    color: AppColors.pastelSky,
+                    size: 18,
+                  ),
                   backgroundColor: AppColors.pastelSky.withOpacity(0.15),
-                  onDeleted: () => _confirmDeleteCategory(c),
+                  onPressed: () => _showCategoryIconDialog(
+                    Map<String, dynamic>.from(c as Map),
+                  ),
+                  onDeleted: () => _confirmDeleteCategory(
+                    Map<String, dynamic>.from(c as Map),
+                  ),
                   side: BorderSide(
                     color: AppColors.pastelSky.withOpacity(0.35),
                   ),
@@ -5715,6 +5789,11 @@ class _MainScreenState extends State<MainScreen> {
           ],
         ),
         const SizedBox(height: 8),
+        Text(
+          'Toca un medio para establecerlo como preferido.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 8),
         FutureBuilder<List<Map<String, dynamic>>>(
           future: LocalDbService.getLocalTransactionMethods(),
           builder: (context, snapshot) {
@@ -5729,14 +5808,20 @@ class _MainScreenState extends State<MainScreen> {
               runSpacing: 8,
               children: snapshot.data!.map((method) {
                 final isDefault = method['isDefault'] == 1;
-                return Chip(
+                final isPreferred = method['isPreferred'] == 1;
+                return InputChip(
                   label: Text(method['name'] as String),
+                  selected: isPreferred,
+                  selectedColor: AppColors.pastelSage.withOpacity(0.18),
+                  onSelected: (_) => _setPreferredTransactionMethod(method),
                   onDeleted: isDefault
                       ? null
                       : () => _confirmDeleteTransactionMethod(method),
                   deleteIcon: isDefault ? null : const Icon(Icons.close),
                   avatar: Icon(
-                    method['appliesTo'] == 'INCOME'
+                    isPreferred
+                        ? Icons.star
+                        : method['appliesTo'] == 'INCOME'
                         ? Icons.south_west
                         : method['appliesTo'] == 'EXPENSE'
                         ? Icons.north_east
@@ -5752,71 +5837,121 @@ class _MainScreenState extends State<MainScreen> {
     );
   }
 
+  Future<void> _setPreferredTransactionMethod(
+    Map<String, dynamic> method,
+  ) async {
+    try {
+      await LocalDbService.setLocalTransactionMethodPreferred(
+        method['id'] as int,
+      );
+      if (mounted) setState(() {});
+    } on StateError catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message.toString())));
+    }
+  }
+
   void _showTransactionMethodDialog() {
     final nameController = TextEditingController();
     var appliesTo = 'BOTH';
-    showDialog<void>(
+    showModalBottomSheet<void>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('Nuevo medio o tipo'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameController,
-                autofocus: true,
-                decoration: const InputDecoration(labelText: 'Nombre'),
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 500),
+          child: Material(
+            color: Theme.of(ctx).cardColor,
+            clipBehavior: Clip.antiAlias,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                20,
+                20,
+                20,
+                MediaQuery.of(ctx).viewInsets.bottom + 20,
               ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                value: appliesTo,
-                decoration: const InputDecoration(labelText: 'Se usa en'),
-                items: const [
-                  DropdownMenuItem(
-                    value: 'BOTH',
-                    child: Text('Ingresos y gastos'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'EXPENSE',
-                    child: Text('Solo gastos'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'INCOME',
-                    child: Text('Solo ingresos'),
-                  ),
-                ],
-                onChanged: (value) {
-                  if (value != null) setDialogState(() => appliesTo = value);
-                },
+              child: StatefulBuilder(
+                builder: (ctx, setDialogState) => Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Nuevo medio o tipo',
+                      style: Theme.of(ctx).textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: nameController,
+                      autofocus: true,
+                      decoration: const InputDecoration(labelText: 'Nombre'),
+                    ),
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<String>(
+                      value: appliesTo,
+                      decoration: const InputDecoration(labelText: 'Se usa en'),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'BOTH',
+                          child: Text('Ingresos y gastos'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'EXPENSE',
+                          child: Text('Solo gastos'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'INCOME',
+                          child: Text('Solo ingresos'),
+                        ),
+                      ],
+                      onChanged: (value) {
+                        if (value != null) {
+                          setDialogState(() => appliesTo = value);
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: const Text('Cancelar'),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          onPressed: () async {
+                            if (nameController.text.trim().isEmpty) return;
+                            try {
+                              await LocalDbService.insertLocalTransactionMethod(
+                                name: nameController.text,
+                                appliesTo: appliesTo,
+                              );
+                              if (!ctx.mounted) return;
+                              Navigator.pop(ctx);
+                              if (mounted) setState(() {});
+                            } on StateError catch (error) {
+                              if (!ctx.mounted) return;
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                SnackBar(
+                                  content: Text(error.message.toString()),
+                                ),
+                              );
+                            }
+                          },
+                          child: const Text('Agregar'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ],
+            ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancelar'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                if (nameController.text.trim().isEmpty) return;
-                try {
-                  await LocalDbService.insertLocalTransactionMethod(
-                    name: nameController.text,
-                    appliesTo: appliesTo,
-                  );
-                  if (dialogContext.mounted) Navigator.pop(dialogContext);
-                  if (mounted) setState(() {});
-                } on StateError catch (error) {
-                  if (!dialogContext.mounted) return;
-                  ScaffoldMessenger.of(dialogContext).showSnackBar(
-                    SnackBar(content: Text(error.message.toString())),
-                  );
-                }
-              },
-              child: const Text('Agregar'),
-            ),
-          ],
         ),
       ),
     );
@@ -6049,7 +6184,8 @@ class _MainScreenState extends State<MainScreen> {
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Center(
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 450),
           child: Material(
@@ -6435,7 +6571,8 @@ class _MainScreenState extends State<MainScreen> {
     final selectedOption = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Center(
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 460),
           child: Material(
@@ -6453,7 +6590,31 @@ class _MainScreenState extends State<MainScreen> {
                   ),
                   const SizedBox(height: 16),
 
-                  // Opción 1: Escáner con IA
+                  // Opción 1: Registro por voz
+                  ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: AppColors.pastelHoney.withOpacity(0.2),
+                      child: const Icon(
+                        Icons.mic_rounded,
+                        color: AppColors.pastelHoney,
+                      ),
+                    ),
+                    title: const Text(
+                      'Agregar por voz',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    subtitle: const Text(
+                      'Dicta el movimiento y revisa el posible registro',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    onTap: () => Navigator.pop(ctx, 'voice'),
+                  ),
+                  const SizedBox(height: 8),
+
+                  // Opción 2: Escáner con IA
                   ListTile(
                     leading: CircleAvatar(
                       backgroundColor: AppColors.pastelSage.withOpacity(0.2),
@@ -6477,7 +6638,7 @@ class _MainScreenState extends State<MainScreen> {
                   ),
                   const SizedBox(height: 8),
 
-                  // Opción 2: Registro Manual
+                  // Opción 3: Registro Manual
                   ListTile(
                     leading: CircleAvatar(
                       backgroundColor: AppColors.pastelSky.withOpacity(0.2),
@@ -6507,10 +6668,548 @@ class _MainScreenState extends State<MainScreen> {
       ),
     );
     if (!mounted) return;
-    if (selectedOption == 'scan') {
+    if (selectedOption == 'voice') {
+      await _startVoiceTransaction();
+    } else if (selectedOption == 'scan') {
       _showScanSourceSelector();
     } else if (selectedOption == 'manual') {
       await _showTxDialog();
+    }
+  }
+
+  Future<void> _startVoiceTransaction() async {
+    if (!await AiFinancialAssistantService.hasConsent()) {
+      if (!mounted) return;
+      final accepted = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Interpretación por IA'),
+          content: const SingleChildScrollView(
+            child: Text(
+              'Para interpretar tu dictado, la app enviará únicamente el texto '
+              'reconocido y los nombres disponibles de cuentas, categorías y '
+              'medios de pago a Groq a través de la API autenticada. No se '
+              'envía el audio ni el historial financiero. Podrás revisar y '
+              'modificar el posible registro antes de guardarlo.',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Ahora no'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Acepto y continuar'),
+            ),
+          ],
+        ),
+      );
+      if (accepted != true) return;
+      await AiFinancialAssistantService.setConsent(true);
+    }
+
+    if (!mounted) return;
+    final speech = SpeechToText();
+    var recognizedText = '';
+    var isListening = false;
+    var isInitializing = true;
+    var errorText = '';
+    var isProcessing = false;
+    var stopRequested = false;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (dialogContext, setSheetState) {
+          Future<void> stopAndInterpret() async {
+            if (isProcessing) return;
+            isProcessing = true;
+            setSheetState(() => isListening = false);
+            await speech.stop();
+            if (!mounted) return;
+            final text = recognizedText.trim();
+            if (text.isEmpty) {
+              isProcessing = false;
+              setSheetState(() {
+                errorText =
+                    'No se reconoció ningún movimiento. Intenta hablar de nuevo.';
+              });
+              return;
+            }
+            if (!sheetContext.mounted) return;
+            Navigator.pop(sheetContext);
+            await _interpretVoiceText(text);
+          }
+
+          Future<void> beginListening() async {
+            setSheetState(() {
+              isInitializing = true;
+              errorText = '';
+              isProcessing = false;
+              stopRequested = false;
+            });
+            try {
+              final initialized = await speech.initialize(
+                onStatus: (status) {
+                  if (status == 'done' || status == 'notListening') {
+                    setSheetState(() => isListening = false);
+                    if (stopRequested) return;
+                    stopRequested = true;
+                    if (recognizedText.trim().isNotEmpty) {
+                      Future<void>.delayed(
+                        const Duration(milliseconds: 250),
+                        stopAndInterpret,
+                      );
+                    }
+                  }
+                },
+                onError: (error) {
+                  setSheetState(() {
+                    isListening = false;
+                    errorText = error.errorMsg.isNotEmpty
+                        ? error.errorMsg
+                        : 'No se pudo iniciar el reconocimiento de voz.';
+                  });
+                },
+              );
+              if (!initialized) {
+                setSheetState(() {
+                  isListening = false;
+                  isInitializing = false;
+                  errorText =
+                      'El reconocimiento de voz no está disponible en este dispositivo.';
+                });
+                return;
+              }
+              setSheetState(() => isInitializing = false);
+              await speech.listen(
+                listenOptions: SpeechListenOptions(
+                  localeId: 'es-ES',
+                  listenFor: const Duration(seconds: 30),
+                  pauseFor: const Duration(seconds: 5),
+                ),
+                onResult: (result) {
+                  setSheetState(() {
+                    recognizedText = result.recognizedWords.trim();
+                  });
+                  if (result.finalResult &&
+                      result.recognizedWords.trim().isNotEmpty &&
+                      !isProcessing &&
+                      !stopRequested) {
+                    stopRequested = true;
+                    Future<void>.delayed(
+                      const Duration(milliseconds: 250),
+                      stopAndInterpret,
+                    );
+                  }
+                },
+              );
+              setSheetState(() => isListening = true);
+            } on MissingPluginException {
+              setSheetState(() {
+                isInitializing = false;
+                isListening = false;
+                errorText =
+                    'La función de voz no está registrada en esta ejecución. '
+                    'Cierra completamente la app y reinstala el APK actualizado.';
+              });
+            } catch (error) {
+              setSheetState(() {
+                isInitializing = false;
+                isListening = false;
+                errorText =
+                    'No se pudo iniciar el microfono: ${error.toString()}';
+              });
+            }
+          }
+
+          if (isInitializing &&
+              !isListening &&
+              recognizedText.isEmpty &&
+              errorText.isEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (isInitializing) beginListening();
+            });
+          }
+
+          return Align(
+            alignment: Alignment.bottomCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Material(
+                color: Theme.of(dialogContext).cardColor,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(24),
+                ),
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    24,
+                    20,
+                    24,
+                    24 + MediaQuery.viewInsetsOf(dialogContext).bottom,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Agregar movimiento por voz',
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Cerrar',
+                            onPressed: () {
+                              speech.stop();
+                              Navigator.pop(sheetContext);
+                            },
+                            icon: const Icon(Icons.close),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Container(
+                        width: double.infinity,
+                        constraints: const BoxConstraints(minHeight: 100),
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: Theme.of(
+                            dialogContext,
+                          ).colorScheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (isInitializing)
+                              const Row(
+                                children: [
+                                  SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                  SizedBox(width: 10),
+                                  Text('Preparando el microfono…'),
+                                ],
+                              )
+                            else if (isProcessing)
+                              const Row(
+                                children: [
+                                  SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                  SizedBox(width: 10),
+                                  Text('Analizando el movimiento…'),
+                                ],
+                              )
+                            else if (isListening)
+                              const Row(
+                                children: [
+                                  Icon(Icons.graphic_eq),
+                                  SizedBox(width: 8),
+                                  Text('Escuchando…'),
+                                ],
+                              )
+                            else
+                              Text(
+                                recognizedText.isEmpty
+                                    ? 'Pulsa el microfono para dictar.'
+                                    : recognizedText,
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (errorText.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          errorText,
+                          style: TextStyle(
+                            color: Theme.of(dialogContext).colorScheme.error,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 16),
+                      if (errorText.isNotEmpty)
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: isProcessing
+                                ? null
+                                : () {
+                                    recognizedText = '';
+                                    setSheetState(() => errorText = '');
+                                    beginListening();
+                                  },
+                            icon: const Icon(Icons.mic_rounded),
+                            label: const Text('Hablar de nuevo'),
+                          ),
+                        )
+                      else if (!isListening && !isInitializing && !isProcessing)
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: beginListening,
+                            icon: const Icon(Icons.mic_rounded),
+                            label: const Text('Hablar'),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _showVoiceDebtConfirmation(VoiceTransactionResult result) async {
+    final titleCtrl = TextEditingController(
+      text:
+          result.debtTitle ??
+          (result.debtDirection == 'FROM_THIRD_PARTY'
+              ? 'Deuda pendiente'
+              : 'Deuda por pagar'),
+    );
+    final personCtrl = TextEditingController(text: result.debtPerson ?? '');
+    final amountCtrl = TextEditingController(
+      text: result.debtAmount?.toStringAsFixed(2) ?? '',
+    );
+    final noteCtrl = TextEditingController(text: result.debtNote ?? '');
+    var direction = result.debtDirection ?? 'FROM_THIRD_PARTY';
+    int? accountId;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Padding(
+          padding: EdgeInsets.fromLTRB(
+            20,
+            20,
+            20,
+            MediaQuery.viewInsetsOf(ctx).bottom + 20,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Confirmar deuda',
+                  style: Theme.of(
+                    ctx,
+                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                      value: 'TO_THIRD_PARTY',
+                      label: Text('Yo debo'),
+                      icon: Icon(Icons.person_outline),
+                    ),
+                    ButtonSegment(
+                      value: 'FROM_THIRD_PARTY',
+                      label: Text('Me deben'),
+                      icon: Icon(Icons.call_received_outlined),
+                    ),
+                  ],
+                  selected: {
+                    direction == 'TO_THIRD_PARTY'
+                        ? 'TO_THIRD_PARTY'
+                        : 'FROM_THIRD_PARTY',
+                  },
+                  onSelectionChanged: (values) =>
+                      setDialogState(() => direction = values.first),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: titleCtrl,
+                  decoration: const InputDecoration(labelText: 'Concepto'),
+                ),
+                TextField(
+                  controller: personCtrl,
+                  decoration: InputDecoration(
+                    labelText: direction == 'FROM_THIRD_PARTY'
+                        ? 'Persona que te debe'
+                        : 'Acreedor',
+                  ),
+                ),
+                TextField(
+                  controller: amountCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(labelText: 'Monto'),
+                ),
+                TextField(
+                  controller: noteCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Nota (opcional)',
+                  ),
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () async {
+                      final amount =
+                          double.tryParse(
+                            amountCtrl.text.replaceAll(',', '.'),
+                          ) ??
+                          0;
+                      if (titleCtrl.text.trim().isEmpty ||
+                          personCtrl.text.trim().isEmpty ||
+                          amount <= 0) {
+                        return;
+                      }
+                      await LocalDbService.insertLocalPersonalDebt(
+                        title: titleCtrl.text,
+                        direction: direction,
+                        creditorName: personCtrl.text,
+                        accountId: accountId,
+                        amount: amount,
+                        currency: result.currency ?? 'PEN',
+                        dueDate: result.date,
+                        note: noteCtrl.text,
+                      );
+                      if (!ctx.mounted) return;
+                      Navigator.pop(ctx);
+                      await loadLocalData();
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Deuda registrada correctamente'),
+                        ),
+                      );
+                    },
+                    child: const Text('Registrar deuda'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _interpretVoiceText(String spokenText) async {
+    final messenger = ScaffoldMessenger.of(context);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: [
+            SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            SizedBox(width: 12),
+            Expanded(child: Text('Interpretando el movimiento…')),
+          ],
+        ),
+      ),
+    );
+
+    try {
+      final allCategories =
+          (initialData?['categories'] as List<dynamic>?) ?? categories;
+      final transactionMethods =
+          await LocalDbService.getLocalTransactionMethods();
+      final result = await VoiceTransactionService.interpret(
+        spokenText: spokenText,
+        accounts: accounts,
+        categories: allCategories,
+        transactionMethods: transactionMethods,
+      );
+      if (!mounted) return;
+      Navigator.pop(context);
+
+      final account = accounts.cast<Map>().where((item) {
+        return item['name']?.toString().trim() == result.accountName?.trim();
+      }).firstOrNull;
+      final category = allCategories.cast<Map>().where((item) {
+        return item['name']?.toString().trim() == result.categoryName?.trim() &&
+            item['type'] == result.transactionType;
+      }).firstOrNull;
+      final prefilledItems = result.items.map((item) {
+        final itemCategory = allCategories.cast<Map>().where((categoryItem) {
+          return categoryItem['name']?.toString().trim() ==
+                  item.categoryName?.trim() &&
+              categoryItem['type'] == 'EXPENSE';
+        }).firstOrNull;
+        final totalPrice =
+            item.totalPrice ?? (item.unitPrice ?? 0) * item.quantity;
+        return {
+          'productName': item.productName,
+          'quantity': item.quantity,
+          'unitPrice': item.unitPrice ?? 0,
+          'totalPrice': totalPrice,
+          'categoryId': itemCategory?['id'] ?? category?['id'],
+        };
+      }).toList();
+
+      if (result.debtDirection != null &&
+          result.debtAmount != null &&
+          result.reimbursementPerson == null) {
+        await _showVoiceDebtConfirmation(result);
+        return;
+      }
+
+      await _showTxDialog(
+        prefilledData: {
+          'transactionType': result.transactionType,
+          'amount': result.amount,
+          'currency': result.currency,
+          'accountId': account?['id'],
+          'categoryId': category?['id'],
+          'description': result.description ?? '',
+          'storeName': result.storeName,
+          'transactionMethod':
+              transactionMethods.cast<Map>().any(
+                (item) => item['name'] == result.transactionMethod,
+              )
+              ? result.transactionMethod
+              : null,
+          'date': result.date,
+          'isHousehold': result.isHousehold,
+          'isHouseholdShared': result.isHouseholdShared,
+          'locationAddress': result.locationAddress,
+          'items': prefilledItems,
+          'reimbursementPerson': result.reimbursementPerson,
+          'reimbursementAmount': result.reimbursementAmount,
+          'reimbursementCurrency': result.reimbursementCurrency,
+        },
+      );
+    } catch (error) {
+      if (!mounted) return;
+      Navigator.pop(context);
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(error.toString().replaceFirst('Exception: ', '')),
+        ),
+      );
     }
   }
 
@@ -6547,10 +7246,22 @@ class _MainScreenState extends State<MainScreen> {
         prefilledData?['transactionType'] ??
         prefilledData?['type'] ??
         'EXPENSE';
+    final preferredAccounts = accounts
+        .where(
+          (account) =>
+              (account['isPreferredForTransactions'] == 1 ||
+                  account['isPreferredForTransactions'] == true) &&
+              (account['availableForUse'] == null ||
+                  account['availableForUse'] == 1 ||
+                  account['availableForUse'] == true),
+        )
+        .toList();
     int selectedAcc =
         accounts.any((a) => a['id'] == prefilledData?['accountId'])
         ? prefilledData!['accountId'] as int
-        : accounts.first['id'];
+        : preferredAccounts.isNotEmpty
+        ? preferredAccounts.first['id'] as int
+        : accounts.first['id'] as int;
     int? transferAccountId;
     final initialMethods = transactionMethods
         .where(
@@ -6584,7 +7295,10 @@ class _MainScreenState extends State<MainScreen> {
         prefilledData?['isHouseholdShared'] == 1 ||
         prefilledData?['isHouseholdShared'] == true ||
         (isEditing && isHome && prefilledData?['isHouseholdShared'] == null);
-    var isReimbursement = linkedReimbursement != null;
+    var isReimbursement =
+        linkedReimbursement != null ||
+        (prefilledData?['reimbursementPerson'] as String?)?.trim().isNotEmpty ==
+            true;
     final activeMemberId =
         profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
     final prefilledMemberId = prefilledData?['memberId'] as String?;
@@ -6616,11 +7330,15 @@ class _MainScreenState extends State<MainScreen> {
           : '',
     );
     final reimbursementPersonCtrl = TextEditingController(
-      text: linkedReimbursement?['creditorName'] as String? ?? '',
+      text:
+          linkedReimbursement?['creditorName'] as String? ??
+          prefilledData?['reimbursementPerson'] as String? ??
+          '',
     );
     final reimbursementAmountCtrl = TextEditingController(
       text:
           (linkedReimbursement?['amount'] as num? ??
+                  prefilledData?['reimbursementAmount'] as num? ??
                   prefilledData?['accountAmount'] as num? ??
                   prefilledData?['amount'] as num?)
               ?.toStringAsFixed(2) ??
@@ -6646,6 +7364,13 @@ class _MainScreenState extends State<MainScreen> {
     String? dailyRateProvider;
     DateTime? dailyRateEffectiveDate;
     var dailyRateRequestId = 0;
+    var showAdvancedOptions =
+        (prefilledData?['locationAddress'] as String?)?.trim().isNotEmpty ==
+            true ||
+        prefilledData?['items'] is List &&
+            (prefilledData?['items'] as List).isNotEmpty ||
+        (prefilledData?['reimbursementPerson'] as String?)?.trim().isNotEmpty ==
+            true;
     var selectedDate =
         DateTime.tryParse(prefilledData?['date'] as String? ?? '') ??
         DateTime.now();
@@ -6683,15 +7408,17 @@ class _MainScreenState extends State<MainScreen> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Center(
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 580),
           child: Material(
-            color: Theme.of(ctx).cardColor,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            color: Theme.of(ctx).colorScheme.surface,
+            clipBehavior: Clip.antiAlias,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
             child: Padding(
               padding: EdgeInsets.only(
-                top: 20,
+                top: 12,
                 left: 20,
                 right: 20,
                 bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
@@ -6879,6 +7606,48 @@ class _MainScreenState extends State<MainScreen> {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        Center(
+                          child: Container(
+                            width: 38,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: Theme.of(ctx).colorScheme.onSurfaceVariant
+                                  .withValues(alpha: 0.45),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                isEditing
+                                    ? 'EDITAR MOVIMIENTO'
+                                    : isSubscriptionPayment
+                                    ? 'REGISTRAR PAGO'
+                                    : isExpense
+                                    ? 'NUEVO GASTO'
+                                    : 'NUEVO INGRESO',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 1.1,
+                                  color: Theme.of(
+                                    ctx,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Cerrar',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () => Navigator.of(ctx).pop(),
+                              icon: const Icon(Icons.close, size: 20),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
                         if (isSubscriptionPayment)
                           Padding(
                             padding: const EdgeInsets.only(bottom: 12),
@@ -6891,26 +7660,20 @@ class _MainScreenState extends State<MainScreen> {
                             ),
                           )
                         else
-                          Center(
+                          SizedBox(
+                            width: double.infinity,
                             child: SegmentedButton<String>(
+                              showSelectedIcon: false,
                               segments: const [
                                 ButtonSegment(
                                   value: 'EXPENSE',
-                                  label: Text('Gasto (-)'),
-                                  icon: Icon(
-                                    Icons.arrow_upward,
-                                    color: AppColors.pastelCoral,
-                                    size: 18,
-                                  ),
+                                  label: Text('Gasto'),
+                                  icon: Icon(Icons.arrow_upward, size: 16),
                                 ),
                                 ButtonSegment(
                                   value: 'INCOME',
-                                  label: Text('Ingreso (+)'),
-                                  icon: Icon(
-                                    Icons.arrow_downward,
-                                    color: AppColors.pastelMint,
-                                    size: 18,
-                                  ),
+                                  label: Text('Ingreso'),
+                                  icon: Icon(Icons.arrow_downward, size: 16),
                                 ),
                               ],
                               selected: {selectedType},
@@ -6947,290 +7710,497 @@ class _MainScreenState extends State<MainScreen> {
                         const SizedBox(height: 16),
 
                         Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
-                            Expanded(
-                              child: DropdownButtonFormField<String>(
-                                value: selectedMethod,
-                                decoration: const InputDecoration(
-                                  labelText: 'Medio / tipo de transacción',
-                                  prefixIcon: Icon(Icons.payments_outlined),
+                            if (allowsMultipleCurrencies)
+                              SizedBox(
+                                width: 92,
+                                child: DropdownButtonFormField<String>(
+                                  value: selectedCurrency,
+                                  isExpanded: true,
+                                  decoration: const InputDecoration(
+                                    isDense: true,
+                                    contentPadding: EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 15,
+                                    ),
+                                  ),
+                                  items: const [
+                                    DropdownMenuItem(
+                                      value: 'PEN',
+                                      child: Text('PEN'),
+                                    ),
+                                    DropdownMenuItem(
+                                      value: 'USD',
+                                      child: Text('USD'),
+                                    ),
+                                    DropdownMenuItem(
+                                      value: 'EUR',
+                                      child: Text('EUR'),
+                                    ),
+                                  ],
+                                  onChanged: (value) {
+                                    setM(() {
+                                      dailyRateRequestId++;
+                                      selectedCurrency =
+                                          value ?? accountCurrency;
+                                      exchangeRateCtrl.clear();
+                                      exchangeRateSource = 'MANUAL';
+                                      dailyUsdToPen = null;
+                                      dailyRateDate = null;
+                                      dailyRateProvider = null;
+                                      dailyRateEffectiveDate = null;
+                                    });
+                                    if (isReimbursement) {
+                                      prefillReimbursementAmount();
+                                    }
+                                  },
                                 ),
-                                items: transactionMethods
-                                    .where(
-                                      (m) =>
-                                          (m['appliesTo'] == selectedType ||
-                                              m['appliesTo'] == 'BOTH') &&
-                                          (!isSubscriptionPayment ||
-                                              m['name'] !=
-                                                  'Transferencia entre mis cuentas'),
-                                    )
-                                    .map(
-                                      (m) => DropdownMenuItem<String>(
-                                        value: m['name'] as String,
-                                        child: Text(m['name'] as String),
-                                      ),
-                                    )
-                                    .toList(),
-                                onChanged: (v) => setM(() {
-                                  selectedMethod = v ?? selectedMethod;
-                                  if (selectedMethod !=
-                                      'Transferencia entre mis cuentas')
-                                    transferAccountId = null;
-                                }),
+                              )
+                            else
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 14,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Theme.of(ctx)
+                                      .colorScheme
+                                      .surfaceContainerHighest
+                                      .withValues(alpha: 0.55),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(
+                                  accountCurrency,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: amtCtrl,
+                                readOnly: isEditing,
+                                onChanged: (_) {
+                                  setM(() {});
+                                  updateInstallmentEstimate();
+                                  if (isReimbursement) {
+                                    prefillReimbursementAmount();
+                                  }
+                                },
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                    ),
+                                style: TextStyle(
+                                  fontSize: 27,
+                                  fontWeight: FontWeight.w700,
+                                  color: isExpense
+                                      ? Theme.of(ctx).colorScheme.error
+                                      : AppColors.pastelMint,
+                                ),
+                                decoration: InputDecoration(
+                                  labelText: isEditing
+                                      ? 'Monto registrado'
+                                      : 'Monto',
+                                  hintText: '0,00',
+                                  border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                  ),
+                                ),
                               ),
                             ),
-                            IconButton(
-                              tooltip: 'Agregar tipo',
-                              icon: const Icon(Icons.add_circle_outline),
-                              onPressed: () async {
-                                final nameCtrl = TextEditingController();
-                                final added = await showDialog<bool>(
-                                  context: ctx,
-                                  builder: (dialogCtx) => AlertDialog(
-                                    title: const Text(
-                                      'Nuevo tipo de transacción',
-                                    ),
-                                    content: TextField(
-                                      controller: nameCtrl,
-                                      autofocus: true,
-                                      decoration: const InputDecoration(
-                                        labelText: 'Nombre',
-                                      ),
-                                    ),
-                                    actions: [
-                                      TextButton(
-                                        onPressed: () =>
-                                            Navigator.pop(dialogCtx, false),
-                                        child: const Text('Cancelar'),
-                                      ),
-                                      FilledButton(
-                                        onPressed: () => Navigator.pop(
-                                          dialogCtx,
-                                          nameCtrl.text.trim().isNotEmpty,
+                          ],
+                        ),
+                        const Divider(height: 20),
+
+                        TextField(
+                          controller: descCtrl,
+                          decoration: InputDecoration(
+                            labelText: 'Concepto',
+                            hintText: isExpense
+                                ? 'Ej. Desayuno, compras...'
+                                : 'Ej. Sueldo, venta...',
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide(
+                                color: Theme.of(ctx).colorScheme.outlineVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          'Categoría',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        if (filteredCats.isEmpty)
+                          Text(
+                            'No hay categorías para este tipo de movimiento.',
+                            style: TextStyle(
+                              color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                            ),
+                          )
+                        else
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                for (final category in filteredCats)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: ChoiceChip(
+                                      showCheckmark: false,
+                                      avatar: _categoryIconWidget(
+                                        Map<String, dynamic>.from(
+                                          category as Map,
                                         ),
-                                        child: const Text('Agregar'),
+                                        size: 15,
+                                        color: selectedCat == category['id']
+                                            ? _categoryAccent(selectedType)
+                                            : Theme.of(
+                                                ctx,
+                                              ).colorScheme.onSurfaceVariant,
                                       ),
-                                    ],
+                                      label: Text(
+                                        category['name'] as String,
+                                        style: TextStyle(
+                                          color: selectedCat == category['id']
+                                              ? _categoryAccent(selectedType)
+                                              : null,
+                                        ),
+                                      ),
+                                      selected: selectedCat == category['id'],
+                                      selectedColor: _categoryAccent(
+                                        selectedType,
+                                      ).withValues(alpha: 0.16),
+                                      backgroundColor: Theme.of(ctx)
+                                          .colorScheme
+                                          .surfaceContainerHighest
+                                          .withValues(alpha: 0.3),
+                                      side: BorderSide(
+                                        color: selectedCat == category['id']
+                                            ? _categoryAccent(
+                                                selectedType,
+                                              ).withValues(alpha: 0.55)
+                                            : Theme.of(
+                                                ctx,
+                                              ).colorScheme.outlineVariant,
+                                      ),
+                                      onSelected: (_) => setM(
+                                        () =>
+                                            selectedCat = category['id'] as int,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            IconButton(
+                              tooltip: showAdvancedOptions
+                                  ? 'Ocultar opciones'
+                                  : 'Más opciones',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () => setM(
+                                () =>
+                                    showAdvancedOptions = !showAdvancedOptions,
+                              ),
+                              icon: Icon(
+                                showAdvancedOptions
+                                    ? Icons.expand_less
+                                    : Icons.tune_outlined,
+                              ),
+                            ),
+                            const Spacer(),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                              ),
+                              icon: const Icon(
+                                Icons.calendar_today_outlined,
+                                size: 16,
+                              ),
+                              label: Text(
+                                DateFormat(
+                                  'dd MMM · HH:mm',
+                                  'es_PE',
+                                ).format(selectedDate),
+                              ),
+                              onPressed: () async {
+                                final date = await showDatePicker(
+                                  context: ctx,
+                                  initialDate: selectedDate,
+                                  firstDate: DateTime(2000),
+                                  lastDate: DateTime.now(),
+                                );
+                                if (date == null || !ctx.mounted) return;
+                                final time = await showTimePicker(
+                                  context: ctx,
+                                  initialTime: TimeOfDay.fromDateTime(
+                                    selectedDate,
                                   ),
                                 );
-                                if (added == true) {
-                                  try {
-                                    await LocalDbService.insertLocalTransactionMethod(
-                                      name: nameCtrl.text,
-                                      appliesTo: 'BOTH',
-                                    );
-                                    final refreshed =
-                                        await LocalDbService.getLocalTransactionMethods();
-                                    setM(() {
-                                      transactionMethods = refreshed;
-                                      selectedMethod = nameCtrl.text.trim();
-                                    });
-                                  } on StateError catch (error) {
-                                    if (!ctx.mounted) return;
-                                    ScaffoldMessenger.of(ctx).showSnackBar(
-                                      SnackBar(
-                                        content: Text(error.message.toString()),
-                                      ),
-                                    );
+                                if (time == null || !ctx.mounted) return;
+                                dailyRateRequestId++;
+                                final shouldLoadDailyRate =
+                                    exchangeRateSource == 'DAILY';
+                                setM(() {
+                                  selectedDate = DateTime(
+                                    date.year,
+                                    date.month,
+                                    date.day,
+                                    time.hour,
+                                    time.minute,
+                                  );
+                                  if (shouldLoadDailyRate) {
+                                    dailyUsdToPen = null;
+                                    dailyRateDate = null;
+                                    dailyRateProvider = null;
+                                    dailyRateEffectiveDate = null;
+                                    exchangeRateCtrl.clear();
                                   }
+                                });
+                                if (shouldLoadDailyRate) {
+                                  await loadDailyRate(selectedDate);
                                 }
                               },
                             ),
                           ],
                         ),
-                        if (selectedMethod ==
-                            'Transferencia entre mis cuentas') ...[
-                          const SizedBox(height: 10),
-                          DropdownButtonFormField<int>(
-                            value: transferAccountId,
-                            decoration: const InputDecoration(
-                              labelText: 'Cuenta de destino',
-                              prefixIcon: Icon(Icons.account_balance_outlined),
+                        if (showAdvancedOptions) ...[
+                          const SizedBox(height: 4),
+                          ExpansionTile(
+                            tilePadding: EdgeInsets.zero,
+                            childrenPadding: const EdgeInsets.only(bottom: 8),
+                            title: const Text('Cuenta o tarjeta'),
+                            subtitle: Text(
+                              accounts.firstWhere(
+                                    (account) => account['id'] == selectedAcc,
+                                  )['name']
+                                  as String,
                             ),
-                            items: accounts
-                                .where((a) => a['id'] != selectedAcc)
-                                .map(
-                                  (a) => DropdownMenuItem<int>(
-                                    value: a['id'] as int,
-                                    child: Text(a['name'] as String),
-                                  ),
-                                )
-                                .toList(),
-                            onChanged: (v) => setM(() {
-                              transferAccountId = v;
-                              if (selectedCurrency == accountCurrency) {
-                                exchangeRateCtrl.clear();
-                                exchangeRateSource = 'MANUAL';
-                                dailyUsdToPen = null;
-                                dailyRateDate = null;
-                                dailyRateProvider = null;
-                                dailyRateEffectiveDate = null;
-                              }
-                            }),
-                          ),
-                        ],
-
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.calendar_today_outlined),
-                          title: const Text('Fecha del movimiento'),
-                          subtitle: Text(
-                            DateFormat(
-                              'dd/MM/yyyy',
-                              'es_PE',
-                            ).format(selectedDate),
-                          ),
-                          trailing: const Icon(Icons.edit_calendar_outlined),
-                          onTap: () async {
-                            final date = await showDatePicker(
-                              context: ctx,
-                              initialDate: selectedDate,
-                              firstDate: DateTime(2000),
-                              lastDate: DateTime.now(),
-                            );
-                            if (date != null) {
-                              dailyRateRequestId++;
-                              final shouldLoadDailyRate =
-                                  exchangeRateSource == 'DAILY';
-                              setM(() {
-                                selectedDate = date;
-                                if (shouldLoadDailyRate) {
-                                  dailyUsdToPen = null;
-                                  dailyRateDate = null;
-                                  dailyRateProvider = null;
-                                  dailyRateEffectiveDate = null;
-                                  exchangeRateCtrl.clear();
-                                }
-                              });
-                              if (shouldLoadDailyRate) {
-                                await loadDailyRate(date);
-                              }
-                            }
-                          },
-                        ),
-                        TextField(
-                          controller: amtCtrl,
-                          readOnly: isEditing,
-                          onChanged: (_) {
-                            setM(() {});
-                            updateInstallmentEstimate();
-                            if (isReimbursement) {
-                              prefillReimbursementAmount();
-                            }
-                          },
-                          keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true,
-                          ),
-                          style: const TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: isEditing
-                                ? 'Monto registrado (no editable)'
-                                : isExpense
-                                ? 'Monto Total del Gasto'
-                                : 'Monto Recibido',
-                            prefixIcon: const Icon(Icons.attach_money),
-                            hintText: '0.00',
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-
-                        DropdownButtonFormField<int>(
-                          value: selectedAcc,
-                          decoration: InputDecoration(
-                            labelText: isExpense
-                                ? 'Cuenta de Origen (Sale dinero)'
-                                : 'Cuenta de Destino (Entra dinero)',
-                            prefixIcon: const Icon(Icons.credit_card),
-                          ),
-                          items: accounts
-                              .map(
-                                (a) => DropdownMenuItem<int>(
-                                  value: a['id'],
-                                  child: Text('${a['name']} (${a['type']})'),
+                            children: [
+                              DropdownButtonFormField<int>(
+                                value: selectedAcc,
+                                decoration: InputDecoration(
+                                  labelText: isExpense
+                                      ? 'Cuenta de origen'
+                                      : 'Cuenta de destino',
+                                  prefixIcon: const Icon(Icons.credit_card),
                                 ),
-                              )
-                              .toList(),
-                          onChanged: (v) {
-                            if (v == null) return;
-                            setM(() {
-                              selectedAcc = v;
-                              dailyRateRequestId++;
-                              exchangeRateCtrl.clear();
-                              exchangeRateSource = 'MANUAL';
-                              dailyUsdToPen = null;
-                              dailyRateDate = null;
-                              dailyRateProvider = null;
-                              dailyRateEffectiveDate = null;
-                              final account = accounts.firstWhere(
-                                (item) => item['id'] == v,
-                              );
-                              final supportsMultiple =
-                                  account['multiCurrency'] == 1 ||
-                                  account['multiCurrency'] == true;
-                              if (!supportsMultiple) {
-                                selectedCurrency =
-                                    account['currency'] as String? ?? 'PEN';
-                              }
-                              if (!isCreditCard()) {
-                                isInstallmentPurchase = false;
-                              }
-                              updateInstallmentEstimate();
-                            });
-                            if (isReimbursement) {
-                              prefillReimbursementAmount();
-                            }
-                          },
-                        ),
-                        const SizedBox(height: 8),
-                        if (allowsMultipleCurrencies)
-                          DropdownButtonFormField<String>(
-                            value: selectedCurrency,
-                            decoration: const InputDecoration(
-                              labelText: 'Moneda del movimiento',
-                              prefixIcon: Icon(Icons.currency_exchange),
-                            ),
-                            items: const [
-                              DropdownMenuItem(
-                                value: 'PEN',
-                                child: Text('Soles (PEN - S/)'),
-                              ),
-                              DropdownMenuItem(
-                                value: 'USD',
-                                child: Text('Dólares (USD - \$)'),
-                              ),
-                              DropdownMenuItem(
-                                value: 'EUR',
-                                child: Text('Euros (EUR - €)'),
+                                items: accounts
+                                    .map(
+                                      (a) => DropdownMenuItem<int>(
+                                        value: a['id'],
+                                        child: Text(
+                                          '${a['name']} (${a['type']})',
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                                onChanged: (v) {
+                                  if (v == null) return;
+                                  setM(() {
+                                    selectedAcc = v;
+                                    dailyRateRequestId++;
+                                    exchangeRateCtrl.clear();
+                                    exchangeRateSource = 'MANUAL';
+                                    dailyUsdToPen = null;
+                                    dailyRateDate = null;
+                                    dailyRateProvider = null;
+                                    dailyRateEffectiveDate = null;
+                                    final account = accounts.firstWhere(
+                                      (item) => item['id'] == v,
+                                    );
+                                    final supportsMultiple =
+                                        account['multiCurrency'] == 1 ||
+                                        account['multiCurrency'] == true;
+                                    if (!supportsMultiple) {
+                                      selectedCurrency =
+                                          account['currency'] as String? ??
+                                          'PEN';
+                                    }
+                                    if (!isCreditCard()) {
+                                      isInstallmentPurchase = false;
+                                    }
+                                    updateInstallmentEstimate();
+                                  });
+                                  if (isReimbursement) {
+                                    prefillReimbursementAmount();
+                                  }
+                                },
                               ),
                             ],
-                            onChanged: (value) {
-                              setM(() {
-                                dailyRateRequestId++;
-                                selectedCurrency = value ?? accountCurrency;
-                                exchangeRateCtrl.clear();
-                                exchangeRateSource = 'MANUAL';
-                                dailyUsdToPen = null;
-                                dailyRateDate = null;
-                                dailyRateProvider = null;
-                                dailyRateEffectiveDate = null;
-                              });
-                              if (isReimbursement) {
-                                prefillReimbursementAmount();
-                              }
-                            },
-                          )
-                        else
-                          InputDecorator(
-                            decoration: const InputDecoration(
-                              labelText: 'Moneda del movimiento',
-                              prefixIcon: Icon(Icons.currency_exchange),
-                            ),
-                            child: Text(accountCurrency),
                           ),
-                        if (showsExchangeRate) ...[
+                          ExpansionTile(
+                            tilePadding: EdgeInsets.zero,
+                            childrenPadding: const EdgeInsets.only(bottom: 8),
+                            initiallyExpanded:
+                                selectedMethod ==
+                                'Transferencia entre mis cuentas',
+                            title: const Text('Medio de pago'),
+                            subtitle: Text(selectedMethod),
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: DropdownButtonFormField<String>(
+                                      value: selectedMethod,
+                                      decoration: const InputDecoration(
+                                        labelText:
+                                            'Medio / tipo de transacción',
+                                        prefixIcon: Icon(
+                                          Icons.payments_outlined,
+                                        ),
+                                      ),
+                                      items: transactionMethods
+                                          .where(
+                                            (m) =>
+                                                (m['appliesTo'] ==
+                                                        selectedType ||
+                                                    m['appliesTo'] == 'BOTH') &&
+                                                (!isSubscriptionPayment ||
+                                                    m['name'] !=
+                                                        'Transferencia entre mis cuentas'),
+                                          )
+                                          .map(
+                                            (m) => DropdownMenuItem<String>(
+                                              value: m['name'] as String,
+                                              child: Text(m['name'] as String),
+                                            ),
+                                          )
+                                          .toList(),
+                                      onChanged: (v) => setM(() {
+                                        selectedMethod = v ?? selectedMethod;
+                                        if (selectedMethod !=
+                                            'Transferencia entre mis cuentas') {
+                                          transferAccountId = null;
+                                        }
+                                      }),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Agregar tipo',
+                                    icon: const Icon(Icons.add_circle_outline),
+                                    onPressed: () async {
+                                      final nameCtrl = TextEditingController();
+                                      final added = await showDialog<bool>(
+                                        context: ctx,
+                                        builder: (dialogCtx) => AlertDialog(
+                                          title: const Text(
+                                            'Nuevo tipo de transacción',
+                                          ),
+                                          content: TextField(
+                                            controller: nameCtrl,
+                                            autofocus: true,
+                                            decoration: const InputDecoration(
+                                              labelText: 'Nombre',
+                                            ),
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () => Navigator.pop(
+                                                dialogCtx,
+                                                false,
+                                              ),
+                                              child: const Text('Cancelar'),
+                                            ),
+                                            FilledButton(
+                                              onPressed: () => Navigator.pop(
+                                                dialogCtx,
+                                                nameCtrl.text.trim().isNotEmpty,
+                                              ),
+                                              child: const Text('Agregar'),
+                                            ),
+                                          ],
+                                        ),
+                                      );
+                                      if (added == true) {
+                                        try {
+                                          await LocalDbService.insertLocalTransactionMethod(
+                                            name: nameCtrl.text,
+                                            appliesTo: 'BOTH',
+                                          );
+                                          final refreshed =
+                                              await LocalDbService.getLocalTransactionMethods();
+                                          setM(() {
+                                            transactionMethods = refreshed;
+                                            selectedMethod = nameCtrl.text
+                                                .trim();
+                                          });
+                                        } on StateError catch (error) {
+                                          if (!ctx.mounted) return;
+                                          ScaffoldMessenger.of(
+                                            ctx,
+                                          ).showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                error.message.toString(),
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                      }
+                                    },
+                                  ),
+                                ],
+                              ),
+                              if (selectedMethod ==
+                                  'Transferencia entre mis cuentas') ...[
+                                const SizedBox(height: 10),
+                                DropdownButtonFormField<int>(
+                                  value: transferAccountId,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Cuenta de destino',
+                                    prefixIcon: Icon(
+                                      Icons.account_balance_outlined,
+                                    ),
+                                  ),
+                                  items: accounts
+                                      .where((a) => a['id'] != selectedAcc)
+                                      .map(
+                                        (a) => DropdownMenuItem<int>(
+                                          value: a['id'] as int,
+                                          child: Text(a['name'] as String),
+                                        ),
+                                      )
+                                      .toList(),
+                                  onChanged: (v) => setM(() {
+                                    transferAccountId = v;
+                                    if (selectedCurrency == accountCurrency) {
+                                      exchangeRateCtrl.clear();
+                                      exchangeRateSource = 'MANUAL';
+                                      dailyUsdToPen = null;
+                                      dailyRateDate = null;
+                                      dailyRateProvider = null;
+                                      dailyRateEffectiveDate = null;
+                                    }
+                                  }),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
+                        if (showsExchangeRate && showAdvancedOptions) ...[
                           const SizedBox(height: 8),
                           Card(
                             color: AppColors.pastelSky.withOpacity(0.08),
@@ -7417,7 +8387,10 @@ class _MainScreenState extends State<MainScreen> {
                         ],
                         const SizedBox(height: 10),
 
-                        if (isExpense && isCreditCard() && !isEditing) ...[
+                        if (showAdvancedOptions &&
+                            isExpense &&
+                            isCreditCard() &&
+                            !isEditing) ...[
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const Text(
@@ -7509,27 +8482,7 @@ class _MainScreenState extends State<MainScreen> {
                           const SizedBox(height: 8),
                         ],
 
-                        DropdownButtonFormField<int>(
-                          value: selectedCat,
-                          decoration: InputDecoration(
-                            labelText: isExpense
-                                ? 'Categoría del Gasto'
-                                : 'Categoría del Ingreso',
-                            prefixIcon: const Icon(Icons.category),
-                          ),
-                          items: filteredCats
-                              .map(
-                                (c) => DropdownMenuItem<int>(
-                                  value: c['id'],
-                                  child: Text(c['name']),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (v) => setM(() => selectedCat = v),
-                        ),
-                        const SizedBox(height: 10),
-
-                        if (isExpense && !isEditing) ...[
+                        if (showAdvancedOptions && isExpense && !isEditing) ...[
                           TextField(
                             controller: storeCtrl,
                             decoration: const InputDecoration(
@@ -7580,7 +8533,7 @@ class _MainScreenState extends State<MainScreen> {
                             ],
                           ),
                           const SizedBox(height: 10),
-                        ] else ...[
+                        ] else if (showAdvancedOptions) ...[
                           TextField(
                             controller: storeCtrl,
                             decoration: const InputDecoration(
@@ -7592,114 +8545,107 @@ class _MainScreenState extends State<MainScreen> {
                           const SizedBox(height: 10),
                         ],
 
-                        TextField(
-                          controller: descCtrl,
-                          decoration: InputDecoration(
-                            labelText: 'Detalle o Descripción',
-                            prefixIcon: Icon(Icons.notes_outlined),
-                            hintText: 'Ej: Compra quincenal de víveres',
+                        if (showAdvancedOptions)
+                          StatefulBuilder(
+                            builder: (context, setAttachmentState) => OutlinedButton.icon(
+                              onPressed: () async {
+                                final selected =
+                                    await showModalBottomSheet<
+                                      List<LocalAttachmentFile>
+                                    >(
+                                      context: context,
+                                      builder: (sheetCtx) => SafeArea(
+                                        child: Wrap(
+                                          children: [
+                                            ListTile(
+                                              leading: const Icon(
+                                                Icons.camera_alt_outlined,
+                                              ),
+                                              title: const Text('Tomar foto'),
+                                              onTap: () async => Navigator.pop(
+                                                sheetCtx,
+                                                await AttachmentService.takePhoto(),
+                                              ),
+                                            ),
+                                            ListTile(
+                                              leading: const Icon(
+                                                Icons.upload_file_outlined,
+                                              ),
+                                              title: const Text(
+                                                'Elegir foto o documento',
+                                              ),
+                                              onTap: () async => Navigator.pop(
+                                                sheetCtx,
+                                                await AttachmentService.pickFiles(),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                if (selected == null) return;
+                                pendingAttachments.addAll(selected);
+                                setAttachmentState(() {});
+                              },
+                              icon: const Icon(Icons.attach_file),
+                              label: Text(
+                                pendingAttachments.isEmpty
+                                    ? 'Adjuntar foto o documento'
+                                    : '${pendingAttachments.length} archivo(s) seleccionado(s)',
+                              ),
+                            ),
                           ),
-                        ),
                         const SizedBox(height: 8),
-                        StatefulBuilder(
-                          builder: (context, setAttachmentState) => OutlinedButton.icon(
-                            onPressed: () async {
-                              final selected =
-                                  await showModalBottomSheet<
-                                    List<LocalAttachmentFile>
-                                  >(
-                                    context: context,
-                                    builder: (sheetCtx) => SafeArea(
-                                      child: Wrap(
-                                        children: [
-                                          ListTile(
-                                            leading: const Icon(
-                                              Icons.camera_alt_outlined,
-                                            ),
-                                            title: const Text('Tomar foto'),
-                                            onTap: () async => Navigator.pop(
-                                              sheetCtx,
-                                              await AttachmentService.takePhoto(),
-                                            ),
-                                          ),
-                                          ListTile(
-                                            leading: const Icon(
-                                              Icons.upload_file_outlined,
-                                            ),
-                                            title: const Text(
-                                              'Elegir foto o documento',
-                                            ),
-                                            onTap: () async => Navigator.pop(
-                                              sheetCtx,
-                                              await AttachmentService.pickFiles(),
-                                            ),
-                                          ),
-                                        ],
+
+                        if (showAdvancedOptions)
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(
+                              isExpense
+                                  ? '🏠 Gasto del Hogar'
+                                  : '🏠 Aporte al Fondo Común de la Casa',
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            subtitle: isExpense
+                                ? const Text(
+                                    'La división entre miembros se configura por separado.',
+                                    style: TextStyle(fontSize: 12),
+                                  )
+                                : null,
+                            value: isHome,
+                            activeThumbColor: isExpense
+                                ? AppColors.pastelCoral
+                                : AppColors.pastelMint,
+                            onChanged: (v) {
+                              if (v && isReimbursement) {
+                                final paid =
+                                    (linkedReimbursement?['paidAmount'] as num?)
+                                        ?.toDouble() ??
+                                    0;
+                                if (paid > 0) {
+                                  ScaffoldMessenger.of(ctx).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Este reembolso ya tiene pagos registrados y no se puede convertir en gasto del hogar.',
                                       ),
                                     ),
                                   );
-                              if (selected == null) return;
-                              pendingAttachments.addAll(selected);
-                              setAttachmentState(() {});
+                                  return;
+                                }
+                              }
+                              setM(() {
+                                if (v && isReimbursement) {
+                                  isReimbursement = false;
+                                }
+                                isHome = v;
+                                if (!v) isHouseholdShared = false;
+                              });
                             },
-                            icon: const Icon(Icons.attach_file),
-                            label: Text(
-                              pendingAttachments.isEmpty
-                                  ? 'Adjuntar foto o documento'
-                                  : '${pendingAttachments.length} archivo(s) seleccionado(s)',
-                            ),
                           ),
-                        ),
-                        const SizedBox(height: 8),
-
-                        SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            isExpense
-                                ? '🏠 Gasto del Hogar'
-                                : '🏠 Aporte al Fondo Común de la Casa',
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          subtitle: isExpense
-                              ? const Text(
-                                  'La división entre miembros se configura por separado.',
-                                  style: TextStyle(fontSize: 12),
-                                )
-                              : null,
-                          value: isHome,
-                          activeThumbColor: isExpense
-                              ? AppColors.pastelCoral
-                              : AppColors.pastelMint,
-                          onChanged: (v) {
-                            if (v && isReimbursement) {
-                              final paid =
-                                  (linkedReimbursement?['paidAmount'] as num?)
-                                      ?.toDouble() ??
-                                  0;
-                              if (paid > 0) {
-                                ScaffoldMessenger.of(ctx).showSnackBar(
-                                  const SnackBar(
-                                    content: Text(
-                                      'Este reembolso ya tiene pagos registrados y no se puede convertir en gasto del hogar.',
-                                    ),
-                                  ),
-                                );
-                                return;
-                              }
-                            }
-                            setM(() {
-                              if (v && isReimbursement) {
-                                isReimbursement = false;
-                              }
-                              isHome = v;
-                              if (!v) isHouseholdShared = false;
-                            });
-                          },
-                        ),
-                        if (isHome && isExpense)
+                        if (showAdvancedOptions && isHome && isExpense)
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const Text(
@@ -7718,7 +8664,7 @@ class _MainScreenState extends State<MainScreen> {
                             onChanged: (value) =>
                                 setM(() => isHouseholdShared = value),
                           ),
-                        if (isExpense) ...[
+                        if (showAdvancedOptions && isExpense) ...[
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const Text(
@@ -7798,7 +8744,7 @@ class _MainScreenState extends State<MainScreen> {
                             ),
                           ],
                         ],
-                        if (isHome) ...[
+                        if (showAdvancedOptions && isHome) ...[
                           const SizedBox(height: 8),
                           DropdownButtonFormField<String>(
                             value: selectedMemberId,
@@ -7916,7 +8862,7 @@ class _MainScreenState extends State<MainScreen> {
                           ],
                         ],
 
-                        if (isExpense) ...[
+                        if (showAdvancedOptions && isExpense) ...[
                           const Divider(height: 28),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -8180,12 +9126,11 @@ class _MainScreenState extends State<MainScreen> {
                               ),
                             ),
                         ],
-
                         const SizedBox(height: 18),
 
                         SizedBox(
                           width: double.infinity,
-                          height: 50,
+                          height: 48,
                           child: ElevatedButton(
                             style: ElevatedButton.styleFrom(
                               backgroundColor: isExpense
@@ -8193,7 +9138,7 @@ class _MainScreenState extends State<MainScreen> {
                                   : AppColors.pastelMint,
                               foregroundColor: Colors.white,
                               shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
+                                borderRadius: BorderRadius.circular(12),
                               ),
                             ),
                             onPressed: () async {
@@ -8539,8 +9484,7 @@ class _MainScreenState extends State<MainScreen> {
                                   }
                                 }
                                 final purchaseDate = selectedDate
-                                    .toIso8601String()
-                                    .split('T')[0];
+                                    .toIso8601String();
                                 if (selectedMethod ==
                                     'Transferencia entre mis cuentas') {
                                   if (selectedType != 'EXPENSE' ||
@@ -8936,14 +9880,8 @@ class _MainScreenState extends State<MainScreen> {
                                 await loadLocalData();
                               }
                             },
-                            child: Text(
-                              isEditing
-                                  ? 'Guardar cambios'
-                                  : isSubscriptionPayment
-                                  ? 'Registrar pago'
-                                  : isExpense
-                                  ? 'Guardar Gasto'
-                                  : 'Guardar Ingreso',
+                            child: const Text(
+                              'Guardar',
                               style: const TextStyle(
                                 fontWeight: FontWeight.bold,
                                 fontSize: 16,
@@ -9014,6 +9952,14 @@ class _MainScreenState extends State<MainScreen> {
         !isEditing ||
         accountToEdit['availableForUse'] == 1 ||
         accountToEdit['availableForUse'] == true;
+    var isPreferredForTransactions = isEditing
+        ? accountToEdit['isPreferredForTransactions'] == 1 ||
+              accountToEdit['isPreferredForTransactions'] == true
+        : !accounts.any(
+            (account) =>
+                account['isPreferredForTransactions'] == 1 ||
+                account['isPreferredForTransactions'] == true,
+          );
     bool isShared = isEditing
         ? (accountToEdit['isShared'] == 1 || accountToEdit['isShared'] == true)
         : false;
@@ -9047,7 +9993,8 @@ class _MainScreenState extends State<MainScreen> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Center(
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 550),
           child: Material(
@@ -9212,6 +10159,19 @@ class _MainScreenState extends State<MainScreen> {
                               ),
                             ),
                           ),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text(
+                            'Cuenta preferida para movimientos',
+                          ),
+                          subtitle: const Text(
+                            'Se seleccionará automáticamente al registrar gastos e ingresos.',
+                          ),
+                          value: isPreferredForTransactions,
+                          activeThumbColor: AppColors.pastelSage,
+                          onChanged: (value) =>
+                              setM(() => isPreferredForTransactions = value),
+                        ),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
                           title: const Text('Permitir más de una moneda'),
@@ -9400,6 +10360,8 @@ class _MainScreenState extends State<MainScreen> {
                                   installmentTea: installmentTea ?? 0,
                                   minimumPaymentPercentage:
                                       minimumPaymentPercentage,
+                                  isPreferredForTransactions:
+                                      isPreferredForTransactions,
                                 );
                               } else {
                                 await LocalDbService.insertLocalAccount(
@@ -9420,6 +10382,8 @@ class _MainScreenState extends State<MainScreen> {
                                   installmentTea: installmentTea ?? 0,
                                   minimumPaymentPercentage:
                                       minimumPaymentPercentage,
+                                  isPreferredForTransactions:
+                                      isPreferredForTransactions,
                                 );
                               }
                               Navigator.pop(ctx);
@@ -9464,7 +10428,8 @@ class _MainScreenState extends State<MainScreen> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Center(
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 550),
           child: Material(
@@ -9731,7 +10696,8 @@ class _MainScreenState extends State<MainScreen> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Center(
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 500),
           child: Material(
@@ -10331,7 +11297,8 @@ class _MainScreenState extends State<MainScreen> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Center(
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 500),
           child: Material(
@@ -10607,57 +11574,212 @@ class _MainScreenState extends State<MainScreen> {
 
   void _showAccountTypeDialog() {
     final nameCtrl = TextEditingController();
-    showDialog(
+    showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Nuevo tipo de cuenta'),
-        content: TextField(
-          controller: nameCtrl,
-          autofocus: true,
-          textCapitalization: TextCapitalization.sentences,
-          decoration: const InputDecoration(
-            labelText: 'Nombre',
-            hintText: 'Ej: Billetera digital',
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 500),
+          child: Material(
+            color: Theme.of(ctx).cardColor,
+            clipBehavior: Clip.antiAlias,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                20,
+                20,
+                20,
+                MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Nuevo tipo de cuenta',
+                    style: Theme.of(ctx).textTheme.titleLarge,
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: nameCtrl,
+                    autofocus: true,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: const InputDecoration(
+                      labelText: 'Nombre',
+                      hintText: 'Ej: Billetera digital',
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('Cancelar'),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: () async {
+                          final name = nameCtrl.text.trim();
+                          if (name.isEmpty) return;
+                          try {
+                            await LocalDbService.insertLocalAccountType(name);
+                            if (!ctx.mounted) return;
+                            Navigator.pop(ctx);
+                            await loadLocalData();
+                          } on StateError catch (error) {
+                            if (!ctx.mounted) return;
+                            ScaffoldMessenger.of(ctx).showSnackBar(
+                              SnackBar(content: Text(error.message.toString())),
+                            );
+                          }
+                        },
+                        child: const Text('Agregar'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancelar'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              final name = nameCtrl.text.trim();
-              if (name.isEmpty) return;
-              try {
-                await LocalDbService.insertLocalAccountType(name);
-                if (!ctx.mounted) return;
-                Navigator.pop(ctx);
-                await loadLocalData();
-              } on StateError catch (error) {
-                if (!ctx.mounted) return;
-                ScaffoldMessenger.of(ctx).showSnackBar(
-                  SnackBar(content: Text(error.message.toString())),
-                );
-              }
-            },
-            child: const Text('Agregar'),
-          ),
-        ],
       ),
     );
+  }
+
+  Future<String?> _selectCategoryEmoji({
+    required String initialEmoji,
+    required String title,
+    required String type,
+  }) async {
+    final emojiController = TextEditingController(text: initialEmoji);
+    var selectedEmoji = initialEmoji;
+    final accent = _categoryAccent(type);
+
+    return showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: Material(
+            color: Theme.of(ctx).colorScheme.surface,
+            clipBehavior: Clip.antiAlias,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                20,
+                20,
+                20,
+                MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: StatefulBuilder(
+                builder: (ctx, setM) => Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: Theme.of(ctx).textTheme.titleMedium),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Text(
+                          selectedEmoji.isEmpty ? '🙂' : selectedEmoji,
+                          style: const TextStyle(fontSize: 32),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'Elige un emoji desde el teclado.',
+                            style: Theme.of(ctx).textTheme.bodySmall,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: emojiController,
+                      autofocus: true,
+                      keyboardType: TextInputType.text,
+                      onChanged: (value) => setM(() => selectedEmoji = value),
+                      decoration: InputDecoration(
+                        labelText: 'Emoji',
+                        hintText: 'Ej. 🍔',
+                        prefixIcon: const Icon(Icons.emoji_emotions_outlined),
+                        suffixIcon: selectedEmoji.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: 'Borrar emoji',
+                                onPressed: () {
+                                  emojiController.clear();
+                                  setM(() => selectedEmoji = '');
+                                },
+                                icon: const Icon(Icons.close),
+                              ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: accent,
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: () =>
+                            Navigator.pop(ctx, selectedEmoji.trim()),
+                        child: const Text('Guardar emoji'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showCategoryIconDialog(Map<String, dynamic> category) async {
+    final selectedEmoji = await _selectCategoryEmoji(
+      initialEmoji: category['iconEmoji'] as String? ?? '',
+      title: 'Emoji de ${category['name']}',
+      type: category['type'] as String? ?? 'EXPENSE',
+    );
+    if (selectedEmoji == null || !mounted) return;
+
+    final updated = await LocalDbService.updateLocalCategoryEmoji(
+      id: category['id'] as int,
+      iconEmoji: selectedEmoji,
+    );
+    if (!mounted) return;
+    if (updated == 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No se encontró la categoría para actualizar.'),
+        ),
+      );
+      return;
+    }
+    await loadLocalData();
   }
 
   // 6. DIÁLOGO CREAR CATEGORÍA
   void _showCatDialog() {
     final nameCtrl = TextEditingController();
     String selectedType = 'EXPENSE';
+    var selectedEmoji = '';
 
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Center(
+      builder: (ctx) => Align(
+        alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 500),
           child: Material(
@@ -10715,6 +11837,25 @@ class _MainScreenState extends State<MainScreen> {
                       onChanged: (v) => setM(() => selectedType = v!),
                     ),
                     const SizedBox(height: 16),
+                    Text('Emoji', style: Theme.of(ctx).textTheme.titleSmall),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      icon: Text(
+                        selectedEmoji.isEmpty ? '🙂' : selectedEmoji,
+                        style: const TextStyle(fontSize: 22),
+                      ),
+                      label: const Text('Elegir emoji'),
+                      onPressed: () async {
+                        final emoji = await _selectCategoryEmoji(
+                          initialEmoji: selectedEmoji,
+                          title: 'Emoji de la categoría',
+                          type: selectedType,
+                        );
+                        if (emoji == null || !ctx.mounted) return;
+                        setM(() => selectedEmoji = emoji);
+                      },
+                    ),
+                    const SizedBox(height: 16),
                     SizedBox(
                       width: double.infinity,
                       height: 48,
@@ -10729,6 +11870,9 @@ class _MainScreenState extends State<MainScreen> {
                               await LocalDbService.insertLocalCategory(
                                 name: nameCtrl.text.trim(),
                                 type: selectedType,
+                                iconEmoji: selectedEmoji.trim().isEmpty
+                                    ? null
+                                    : selectedEmoji.trim(),
                               );
                               if (!ctx.mounted) return;
                               Navigator.pop(ctx);

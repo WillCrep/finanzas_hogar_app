@@ -83,6 +83,15 @@ class LocalDbService {
     return source;
   }
 
+  static Future<bool> _hasColumn(
+    DatabaseExecutor db,
+    String table,
+    String columnName,
+  ) async {
+    final columns = await db.rawQuery('PRAGMA table_info($table)');
+    return columns.any((column) => column['name'] == columnName);
+  }
+
   static Future<void> importDatabaseBytes(List<int> bytes) async {
     if (bytes.isEmpty)
       throw ArgumentError('El archivo seleccionado está vacío.');
@@ -109,7 +118,7 @@ class LocalDbService {
 
     return await openDatabase(
       path,
-      version: 28,
+      version: 30,
       onCreate: (db, version) async {
         // 1. Cuentas
         await db.execute('''
@@ -130,6 +139,7 @@ class LocalDbService {
             accountTypeId INTEGER,
             multiCurrency INTEGER NOT NULL DEFAULT 0,
             availableForUse INTEGER NOT NULL DEFAULT 1,
+            isPreferredForTransactions INTEGER NOT NULL DEFAULT 0,
             is_synced INTEGER DEFAULT 1
           )
         ''');
@@ -141,6 +151,8 @@ class LocalDbService {
             name TEXT NOT NULL,
             type TEXT NOT NULL,
             color TEXT,
+            iconCodePoint INTEGER,
+            iconEmoji TEXT,
             is_synced INTEGER DEFAULT 1
           )
         ''');
@@ -484,15 +496,54 @@ class LocalDbService {
           );
         }
         if (oldVersion < 28) {
-          await db.execute(
-            'ALTER TABLE transactions ADD COLUMN installmentTea REAL',
-          );
-          await db.execute(
-            'ALTER TABLE transactions ADD COLUMN installmentPrincipalRemaining REAL',
-          );
+          if (!await _hasColumn(db, 'transactions', 'installmentTea')) {
+            await db.execute(
+              'ALTER TABLE transactions ADD COLUMN installmentTea REAL',
+            );
+          }
+          if (!await _hasColumn(
+            db,
+            'transactions',
+            'installmentPrincipalRemaining',
+          )) {
+            await db.execute(
+              'ALTER TABLE transactions ADD COLUMN installmentPrincipalRemaining REAL',
+            );
+          }
           await db.execute(
             'UPDATE transactions SET isHouseholdShared = 1 WHERE isHousehold = 1',
           );
+        }
+        if (oldVersion < 29) {
+          if (!await _hasColumn(db, 'accounts', 'isPreferredForTransactions')) {
+            await db.execute(
+              'ALTER TABLE accounts ADD COLUMN isPreferredForTransactions INTEGER NOT NULL DEFAULT 0',
+            );
+          }
+          if (!await _hasColumn(db, 'categories', 'iconCodePoint')) {
+            await db.execute(
+              'ALTER TABLE categories ADD COLUMN iconCodePoint INTEGER',
+            );
+          }
+          if (oldVersion >= 14 &&
+              !await _hasColumn(db, 'transaction_methods', 'isPreferred')) {
+            await db.execute(
+              'ALTER TABLE transaction_methods ADD COLUMN isPreferred INTEGER NOT NULL DEFAULT 0',
+            );
+          }
+          await db.execute(
+            'UPDATE accounts SET isPreferredForTransactions = 1 '
+            'WHERE id = (SELECT id FROM accounts WHERE availableForUse = 1 ORDER BY id LIMIT 1) '
+            'AND NOT EXISTS (SELECT 1 FROM accounts WHERE isPreferredForTransactions = 1)',
+          );
+          await db.execute(
+            "UPDATE transaction_methods SET isPreferred = CASE WHEN name = 'Efectivo' THEN 1 ELSE 0 END "
+            'WHERE NOT EXISTS (SELECT 1 FROM transaction_methods WHERE isPreferred = 1)',
+          );
+        }
+        if (oldVersion < 30 &&
+            !await _hasColumn(db, 'categories', 'iconEmoji')) {
+          await db.execute('ALTER TABLE categories ADD COLUMN iconEmoji TEXT');
         }
       },
     );
@@ -573,6 +624,7 @@ class LocalDbService {
         name TEXT NOT NULL,
         appliesTo TEXT NOT NULL DEFAULT 'BOTH',
         isDefault INTEGER NOT NULL DEFAULT 0,
+        isPreferred INTEGER NOT NULL DEFAULT 0,
         is_synced INTEGER NOT NULL DEFAULT 0
       )
     ''');
@@ -608,6 +660,7 @@ class LocalDbService {
         'name': method.$1,
         'appliesTo': method.$2,
         'isDefault': 1,
+        'isPreferred': method.$1 == 'Efectivo' ? 1 : 0,
         'is_synced': 1,
       }, conflictAlgorithm: ConflictAlgorithm.ignore);
     }
@@ -1420,14 +1473,37 @@ class LocalDbService {
     if (type == null)
       return client.query(
         'transaction_methods',
-        orderBy: 'isDefault DESC, name COLLATE NOCASE',
+        orderBy: 'isPreferred DESC, isDefault DESC, name COLLATE NOCASE',
       );
     return client.query(
       'transaction_methods',
       where: 'appliesTo = ? OR appliesTo = ?',
       whereArgs: [type, 'BOTH'],
-      orderBy: 'isDefault DESC, name COLLATE NOCASE',
+      orderBy: 'isPreferred DESC, isDefault DESC, name COLLATE NOCASE',
     );
+  }
+
+  static Future<int> setLocalTransactionMethodPreferred(int id) async {
+    final client = await db;
+    return client.transaction((txn) async {
+      final method = await txn.query(
+        'transaction_methods',
+        columns: ['id'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (method.isEmpty) {
+        throw StateError('No existe el medio de pago seleccionado.');
+      }
+      await txn.update('transaction_methods', {'isPreferred': 0});
+      return txn.update(
+        'transaction_methods',
+        {'isPreferred': 1},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    });
   }
 
   static Future<int> insertLocalTransactionMethod({
@@ -1449,25 +1525,46 @@ class LocalDbService {
       'name': normalizedName,
       'appliesTo': appliesTo,
       'isDefault': 0,
+      'isPreferred': 0,
       'is_synced': 0,
     });
   }
 
   static Future<int> deleteLocalTransactionMethod(int id) async {
     final client = await db;
-    final method = await client.query(
-      'transaction_methods',
-      columns: ['isDefault'],
-      where: 'id = ?',
-      whereArgs: [id],
-      limit: 1,
-    );
-    if (method.isEmpty || method.first['isDefault'] == 1) return 0;
-    return client.delete(
-      'transaction_methods',
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+    return client.transaction((txn) async {
+      final methods = await txn.query(
+        'transaction_methods',
+        columns: ['isDefault', 'isPreferred'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (methods.isEmpty || methods.first['isDefault'] == 1) return 0;
+      final wasPreferred = methods.first['isPreferred'] == 1;
+      final deleted = await txn.delete(
+        'transaction_methods',
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (wasPreferred && deleted > 0) {
+        final fallback = await txn.query(
+          'transaction_methods',
+          columns: ['id'],
+          orderBy: 'isDefault DESC, name COLLATE NOCASE',
+          limit: 1,
+        );
+        if (fallback.isNotEmpty) {
+          await txn.update(
+            'transaction_methods',
+            {'isPreferred': 1},
+            where: 'id = ?',
+            whereArgs: [fallback.first['id']],
+          );
+        }
+      }
+      return deleted;
+    });
   }
 
   static Future<int> insertLocalTransfer({
@@ -2953,6 +3050,27 @@ class LocalDbService {
     required List<dynamic> savingsGoals,
   }) async {
     final client = await db;
+    final preferredAccountRows = await client.query(
+      'accounts',
+      columns: ['id'],
+      where: 'isPreferredForTransactions = 1',
+      limit: 1,
+    );
+    final preferredAccountId = preferredAccountRows.isEmpty
+        ? null
+        : preferredAccountRows.first['id'];
+    final savedCategoryIcons = await client.query(
+      'categories',
+      columns: ['name', 'type', 'iconCodePoint', 'iconEmoji'],
+      where: 'iconCodePoint IS NOT NULL OR iconEmoji IS NOT NULL',
+    );
+    final categoryIcons = {
+      for (final category in savedCategoryIcons)
+        '${category['name']}|${category['type']}': {
+          'iconCodePoint': category['iconCodePoint'],
+          'iconEmoji': category['iconEmoji'],
+        },
+    };
     final existingSubscriptions = await client.query(
       'subscriptions',
       where: 'is_synced = 1',
@@ -2974,6 +3092,7 @@ class LocalDbService {
         'paymentDueDay': a['paymentDueDay'],
         'installmentTea': a['installmentTea'] ?? 0,
         'accountTypeId': a['accountTypeId'] ?? 1,
+        'isPreferredForTransactions': a['id'] == preferredAccountId ? 1 : 0,
         'is_synced': 1,
       });
     }
@@ -2986,6 +3105,12 @@ class LocalDbService {
         'name': c['name'],
         'type': c['type'],
         'color': c['color'] ?? '#6BA292',
+        'iconCodePoint':
+            c['iconCodePoint'] ??
+            categoryIcons['${c['name']}|${c['type']}']?['iconCodePoint'],
+        'iconEmoji':
+            c['iconEmoji'] ??
+            categoryIcons['${c['name']}|${c['type']}']?['iconEmoji'],
         'is_synced': 1,
       });
     }
@@ -3104,6 +3229,29 @@ class LocalDbService {
     }
 
     await batch.commit(noResult: true);
+    final preferredAccount = await client.query(
+      'accounts',
+      columns: ['id'],
+      where: 'isPreferredForTransactions = 1',
+      limit: 1,
+    );
+    if (preferredAccount.isEmpty) {
+      final fallbackAccount = await client.query(
+        'accounts',
+        columns: ['id'],
+        where: 'availableForUse = 1',
+        orderBy: 'id',
+        limit: 1,
+      );
+      if (fallbackAccount.isNotEmpty) {
+        await client.update(
+          'accounts',
+          {'isPreferredForTransactions': 1},
+          where: 'id = ?',
+          whereArgs: [fallbackAccount.first['id']],
+        );
+      }
+    }
   }
 
   // CREAR CUENTA EN SQLITE LOCAL
@@ -3122,24 +3270,39 @@ class LocalDbService {
     int? paymentDueDay,
     double installmentTea = 0,
     double minimumPaymentPercentage = 0,
+    bool isPreferredForTransactions = false,
   }) async {
     final client = await db;
-    return await client.insert('accounts', {
-      'name': name,
-      'accountTypeId': accountTypeId,
-      'type': typeName,
-      'balance': initialBalance,
-      'currency': currency,
-      'isShared': isShared ? 1 : 0,
-      'ownerMemberId': isShared ? null : ownerMemberId,
-      'allowHouseholdPayments': isShared || allowHouseholdPayments ? 1 : 0,
-      'multiCurrency': multiCurrency ? 1 : 0,
-      'availableForUse': availableForUse ? 1 : 0,
-      'statementDay': statementDay,
-      'paymentDueDay': paymentDueDay,
-      'installmentTea': installmentTea,
-      'minimumPaymentPercentage': minimumPaymentPercentage,
-      'is_synced': 0, // 👈 Pendiente de subir a Azure
+    return client.transaction((txn) async {
+      final existingPreferred = await txn.query(
+        'accounts',
+        columns: ['id'],
+        where: 'isPreferredForTransactions = 1',
+        limit: 1,
+      );
+      final makePreferred =
+          isPreferredForTransactions || existingPreferred.isEmpty;
+      if (makePreferred) {
+        await txn.update('accounts', {'isPreferredForTransactions': 0});
+      }
+      return txn.insert('accounts', {
+        'name': name,
+        'accountTypeId': accountTypeId,
+        'type': typeName,
+        'balance': initialBalance,
+        'currency': currency,
+        'isShared': isShared ? 1 : 0,
+        'ownerMemberId': isShared ? null : ownerMemberId,
+        'allowHouseholdPayments': isShared || allowHouseholdPayments ? 1 : 0,
+        'multiCurrency': multiCurrency ? 1 : 0,
+        'availableForUse': availableForUse ? 1 : 0,
+        'isPreferredForTransactions': makePreferred ? 1 : 0,
+        'statementDay': statementDay,
+        'paymentDueDay': paymentDueDay,
+        'installmentTea': installmentTea,
+        'minimumPaymentPercentage': minimumPaymentPercentage,
+        'is_synced': 0,
+      });
     });
   }
 
@@ -3159,11 +3322,19 @@ class LocalDbService {
     int? paymentDueDay,
     double installmentTea = 0,
     double minimumPaymentPercentage = 0,
+    bool? isPreferredForTransactions,
   }) async {
     final client = await db;
-    return await client.update(
-      'accounts',
-      {
+    return client.transaction((txn) async {
+      if (isPreferredForTransactions == true) {
+        await txn.update(
+          'accounts',
+          {'isPreferredForTransactions': 0},
+          where: 'id != ?',
+          whereArgs: [id],
+        );
+      }
+      final values = <String, Object?>{
         'name': name,
         'accountTypeId': accountTypeId,
         'type': typeName,
@@ -3177,11 +3348,45 @@ class LocalDbService {
         'paymentDueDay': paymentDueDay,
         'installmentTea': installmentTea,
         'minimumPaymentPercentage': minimumPaymentPercentage,
-        'is_synced': 0, // 👈 Marca como pendiente de sincronizar
-      },
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+        'is_synced': 0,
+      };
+      if (isPreferredForTransactions != null) {
+        values['isPreferredForTransactions'] = isPreferredForTransactions
+            ? 1
+            : 0;
+      }
+      final updated = await txn.update(
+        'accounts',
+        values,
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (updated > 0 && isPreferredForTransactions == false) {
+        final preferred = await txn.query(
+          'accounts',
+          columns: ['id'],
+          where: 'isPreferredForTransactions = 1',
+          limit: 1,
+        );
+        if (preferred.isEmpty) {
+          final fallback = await txn.query(
+            'accounts',
+            columns: ['id'],
+            where: 'id != ? AND availableForUse = 1',
+            whereArgs: [id],
+            orderBy: 'id',
+            limit: 1,
+          );
+          await txn.update(
+            'accounts',
+            {'isPreferredForTransactions': 1},
+            where: 'id = ?',
+            whereArgs: [fallback.isEmpty ? id : fallback.first['id']],
+          );
+        }
+      }
+      return updated;
+    });
   }
 
   static Future<List<Map<String, dynamic>>> getCardPaymentSchedules(
@@ -3238,12 +3443,45 @@ class LocalDbService {
   // ELIMINAR CUENTA EN SQLITE LOCAL
   static Future<int> deleteLocalAccount(int id) async {
     final client = await db;
-    return await client.delete('accounts', where: 'id = ?', whereArgs: [id]);
+    return client.transaction((txn) async {
+      final deleted = await txn.delete(
+        'accounts',
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (deleted == 0) return 0;
+      final preferred = await txn.query(
+        'accounts',
+        columns: ['id'],
+        where: 'isPreferredForTransactions = 1',
+        limit: 1,
+      );
+      if (preferred.isEmpty) {
+        final fallback = await txn.query(
+          'accounts',
+          columns: ['id'],
+          where: 'availableForUse = 1',
+          orderBy: 'id',
+          limit: 1,
+        );
+        if (fallback.isNotEmpty) {
+          await txn.update(
+            'accounts',
+            {'isPreferredForTransactions': 1},
+            where: 'id = ?',
+            whereArgs: [fallback.first['id']],
+          );
+        }
+      }
+      return deleted;
+    });
   }
 
   static Future<int> insertLocalCategory({
     required String name,
     required String type,
+    int? iconCodePoint,
+    String? iconEmoji,
   }) async {
     final client = await db;
     final existing = await client.query(
@@ -3259,8 +3497,27 @@ class LocalDbService {
       'name': name,
       'type': type,
       'color': '#6BA292',
+      'iconCodePoint': iconCodePoint,
+      'iconEmoji': iconEmoji,
       'is_synced': 0,
     });
+  }
+
+  static Future<int> updateLocalCategoryEmoji({
+    required int id,
+    required String iconEmoji,
+  }) async {
+    final client = await db;
+    return client.update(
+      'categories',
+      {
+        'iconEmoji': iconEmoji.trim().isEmpty ? null : iconEmoji.trim(),
+        'iconCodePoint': null,
+        'is_synced': 0,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
   }
 
   static Future<int> deleteLocalCategory(int id) async {

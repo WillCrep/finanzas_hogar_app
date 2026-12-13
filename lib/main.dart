@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'screens/auth_screen.dart';
@@ -31,7 +32,9 @@ class FinanceApp extends StatefulWidget {
 }
 
 class _FinanceAppState extends State<FinanceApp> {
-  static const _quickActions = MethodChannel('com.mifinanza.finanzas_hogar_app/quick_actions');
+  static const _quickActions = MethodChannel(
+    'com.mifinanza.finanzas_hogar_app/quick_actions',
+  );
   bool isDarkMode = true;
   bool isAuthenticated = false;
   bool isCheckingAuth = true;
@@ -51,8 +54,11 @@ class _FinanceAppState extends State<FinanceApp> {
 
   Future<void> _loadInitialQuickAction() async {
     try {
-      final action = await _quickActions.invokeMethod<String>('getInitialQuickAction');
-      if (action != null && mounted) setState(() => pendingQuickAction = action);
+      final action = await _quickActions.invokeMethod<String>(
+        'getInitialQuickAction',
+      );
+      if (action != null && mounted)
+        setState(() => pendingQuickAction = action);
     } on PlatformException {
       // El canal solo existe en Android; las demás plataformas continúan normal.
     }
@@ -78,6 +84,13 @@ class _FinanceAppState extends State<FinanceApp> {
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),
       themeMode: isDarkMode ? ThemeMode.dark : ThemeMode.light,
+      locale: const Locale('es', 'PE'),
+      supportedLocales: const [Locale('es', 'PE')],
+      localizationsDelegates: const [
+        GlobalMaterialLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+        GlobalCupertinoLocalizations.delegate,
+      ],
       home: isCheckingAuth
           ? const Scaffold(
               body: Center(

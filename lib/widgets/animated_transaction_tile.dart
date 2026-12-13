@@ -1,25 +1,46 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../theme/app_theme.dart';
+import 'category_icon.dart';
 
 class AnimatedTransactionTile extends StatelessWidget {
   final Map<String, dynamic> transaction;
+  final Map<String, dynamic>? categoryDetails;
   final int index;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final String? accountCurrency;
+  final Map<int, String>? accountCurrencies;
 
   const AnimatedTransactionTile({
     super.key,
     required this.transaction,
     required this.index,
     required this.onTap,
+    this.categoryDetails,
     this.accountCurrency,
+    this.accountCurrencies,
   });
 
   String _format(num amount, String curr) {
-    final sym = curr.toUpperCase() == 'PEN' ? 'S/' : '\$';
+    final sym = switch (curr.toUpperCase()) {
+      'PEN' => 'S/',
+      'EUR' => '€',
+      _ => '\$',
+    };
     return '$sym ${NumberFormat("#,##0.00", "es_PE").format(amount)}';
   }
+
+  Widget _badge(String label, Color color) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.16),
+      borderRadius: BorderRadius.circular(5),
+    ),
+    child: Text(
+      label,
+      style: TextStyle(color: color, fontSize: 9, fontWeight: FontWeight.bold),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -27,12 +48,15 @@ class AnimatedTransactionTile extends StatelessWidget {
         transaction['type'] == 'INCOME' ||
         transaction['type'] == 'REIMBURSEMENT';
     final isTransfer = transaction['transferId'] != null;
-    final displayCurrency = isTransfer
-        ? accountCurrency ?? transaction['currency'] as String? ?? 'PEN'
+    final displayAccountCurrency =
+        accountCurrency ?? accountCurrencies?[transaction['accountId']];
+    final currency = isTransfer
+        ? displayAccountCurrency ?? transaction['currency'] as String? ?? 'PEN'
         : transaction['currency'] as String? ?? 'PEN';
-    final displayAmount = isTransfer
+    final amount = isTransfer
         ? transaction['accountAmount'] as num? ?? transaction['amount'] as num
         : transaction['amount'] as num;
+    final color = isIncome ? AppColors.pastelMint : AppColors.pastelCoral;
     final isHome =
         transaction['isHousehold'] == true || transaction['isHousehold'] == 1;
     final isHouseholdShared =
@@ -51,151 +75,110 @@ class AnimatedTransactionTile extends StatelessWidget {
         : reimbursementPaid > 0
         ? 'Parcial'
         : 'Por cobrar';
-    final color = isIncome ? AppColors.pastelMint : AppColors.pastelCoral;
+    final dateText = transaction['date'] as String? ?? '';
+    final date = DateTime.tryParse(dateText);
+    final time = date == null || !RegExp(r'[T ]').hasMatch(dateText)
+        ? null
+        : DateFormat('HH:mm').format(date);
+    final categoryName = transaction['category']?.toString() ?? 'General';
+    final title =
+        transaction['description']?.toString().trim().isNotEmpty == true
+        ? transaction['description'].toString()
+        : transaction['storeName']?.toString().trim().isNotEmpty == true
+        ? transaction['storeName'].toString()
+        : categoryName;
 
     return TweenAnimationBuilder<double>(
-      duration: Duration(milliseconds: 300 + (index * 60)),
+      duration: Duration(milliseconds: 220 + (index.clamp(0, 3).toInt() * 40)),
       tween: Tween(begin: 0.0, end: 1.0),
       curve: Curves.easeOutQuad,
-      builder: (context, value, child) {
-        return Transform.translate(
-          offset: Offset(40 * (1 - value), 0),
-          child: Opacity(opacity: value, child: child),
-        );
-      },
-      child: Card(
-        margin: const EdgeInsets.only(bottom: 10),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(12),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            child: Row(
-              children: [
-                CircleAvatar(
-                  radius: 20,
-                  backgroundColor: color.withOpacity(0.18),
-                  child: Icon(
-                    isIncome ? Icons.arrow_downward : Icons.arrow_upward,
-                    color: color,
-                    size: 18,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            transaction['category'] ?? 'General',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 14,
-                            ),
-                          ),
-                          if (isHome) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: AppColors.pastelLavender.withOpacity(
-                                  0.2,
-                                ),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: const Text(
-                                'Hogar',
-                                style: TextStyle(
-                                  color: AppColors.pastelLavender,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                          ],
-                          if (isHome && isHouseholdShared) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: AppColors.pastelMint.withValues(
-                                  alpha: 0.2,
-                                ),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: const Text(
-                                'Dividido',
-                                style: TextStyle(
-                                  color: AppColors.pastelMint,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                          ],
-                          if (linkedReimbursement != null) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: AppColors.pastelMint.withOpacity(0.2),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                reimbursementLabel,
-                                style: TextStyle(
-                                  color: AppColors.pastelMint,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '${transaction['description'] ?? ''} • ${transaction['paidBy']}',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: Colors.grey,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
+      builder: (context, value, child) => Opacity(
+        opacity: value,
+        child: Transform.translate(
+          offset: Offset(12 * (1 - value), 0),
+          child: child,
+        ),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '${isIncome ? '+' : '-'}${_format(displayAmount, displayCurrency)}',
-                      style: TextStyle(
-                        color: color,
-                        fontWeight: FontWeight.w800,
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
                         fontSize: 14,
                       ),
                     ),
-                    Text(
-                      transaction['date'],
-                      style: const TextStyle(fontSize: 10, color: Colors.grey),
+                    const SizedBox(height: 3),
+                    Wrap(
+                      spacing: 3,
+                      runSpacing: 2,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: Center(
+                            child: buildCategoryIcon(
+                              categoryDetails,
+                              size: 12,
+                              color: color,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          time == null ? categoryName : '$categoryName - $time',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: Colors.grey,
+                          ),
+                        ),
+                        if (isHome) _badge('Hogar', AppColors.pastelLavender),
+                        if (isHome && isHouseholdShared)
+                          _badge('Dividido', AppColors.pastelMint),
+                        if (linkedReimbursement != null)
+                          _badge(reimbursementLabel, AppColors.pastelMint),
+                      ],
                     ),
                   ],
                 ),
-                const SizedBox(width: 4),
-                const Icon(Icons.chevron_right, color: Colors.grey, size: 20),
-              ],
-            ),
+              ),
+              const SizedBox(width: 8),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    '${isIncome ? '+' : '-'}${_format(amount, currency)}',
+                    textAlign: TextAlign.end,
+                    style: TextStyle(
+                      color: color,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                    ),
+                  ),
+                  if (!isTransfer &&
+                      displayAccountCurrency != null &&
+                      currency != displayAccountCurrency &&
+                      transaction['accountAmount'] is num)
+                    Text(
+                      'Cuenta: ${_format(transaction['accountAmount'] as num, displayAccountCurrency)}',
+                      style: const TextStyle(fontSize: 9, color: Colors.grey),
+                    ),
+                ],
+              ),
+            ],
           ),
         ),
       ),

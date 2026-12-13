@@ -59,6 +59,37 @@ void main() {
         isNull,
       );
     });
+
+    test('includes timestamped movements through the whole cutoff day', () {
+      final transactions = [
+        {
+          'id': 1,
+          'accountId': 5,
+          'currency': 'PEN',
+          'type': 'EXPENSE',
+          'amount': 100.0,
+          'date': '2026-12-13T21:00:00.000',
+        },
+        {
+          'id': 2,
+          'accountId': 5,
+          'currency': 'PEN',
+          'type': 'INCOME',
+          'amount': 100.0,
+          'date': '2026-12-13T22:00:00.000',
+        },
+      ];
+
+      expect(
+        CardDebtSettlementService.latestFullPaymentTransaction(
+          accountId: 5,
+          currency: 'PEN',
+          throughDate: DateTime(2026, 12, 13, 9),
+          transactions: transactions,
+        )?['id'],
+        2,
+      );
+    });
   });
 
   group('CardDebtSettlementService installment counts', () {

@@ -28,13 +28,17 @@ class PaymentNotificationService {
     timezone_data.initializeTimeZones();
     try {
       final timeZoneInfo = await FlutterTimezone.getLocalTimezone();
-      timezone.setLocalLocation(timezone.getLocation(timeZoneInfo.identifier));
+      final location = switch (timeZoneInfo.identifier) {
+        'GMT' || 'UTC' => timezone.UTC,
+        final identifier => timezone.getLocation(identifier),
+      };
+      timezone.setLocalLocation(location);
     } catch (error, stackTrace) {
       // Una zona no reconocida no debe impedir que la app arranque ni que
       // el usuario pueda activar las demás funciones.
       debugPrint('No se pudo detectar la zona horaria local: $error');
       debugPrintStack(stackTrace: stackTrace);
-      timezone.setLocalLocation(timezone.getLocation('UTC'));
+      timezone.setLocalLocation(timezone.UTC);
     }
 
     await _notifications.initialize(

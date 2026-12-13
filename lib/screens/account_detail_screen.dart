@@ -5,6 +5,7 @@ import '../services/account_statement_pdf_service.dart';
 import '../services/local_db_service.dart';
 import '../services/card_payment_schedule.dart';
 import '../services/payment_notification_service.dart';
+import '../widgets/transaction_history_list.dart';
 
 class AccountDetailScreen extends StatefulWidget {
   final Map<String, dynamic> account;
@@ -522,83 +523,11 @@ class _AccountDetailScreenState extends State<AccountDetailScreen> {
               ),
             )
           else
-            ...transactions.map(
-              (tx) => ListTile(
-                contentPadding: EdgeInsets.zero,
-                onTap: widget.onTransactionTap == null
-                    ? null
-                    : () => widget.onTransactionTap!(tx),
-                leading: CircleAvatar(
-                  backgroundColor:
-                      (tx['type'] == 'INCOME' || tx['type'] == 'REIMBURSEMENT'
-                              ? AppColors.pastelMint
-                              : AppColors.pastelCoral)
-                          .withOpacity(.15),
-                  child: Icon(
-                    tx['type'] == 'INCOME' || tx['type'] == 'REIMBURSEMENT'
-                        ? Icons.arrow_downward
-                        : Icons.arrow_upward,
-                    color:
-                        tx['type'] == 'INCOME' || tx['type'] == 'REIMBURSEMENT'
-                        ? AppColors.pastelMint
-                        : AppColors.pastelCoral,
-                  ),
-                ),
-                title: Text(
-                  tx['description']?.toString().isNotEmpty == true
-                      ? tx['description'].toString()
-                      : (tx['storeName'] ?? tx['category'] ?? 'Movimiento'),
-                ),
-                subtitle: Text(
-                  '${tx['date']} • ${tx['category'] ?? 'Sin categoría'}${tx['transactionMethod'] == null ? '' : ' • ${tx['transactionMethod']}'}',
-                ),
-                trailing: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Builder(
-                      builder: (context) {
-                        final isTransfer = tx['transferId'] != null;
-                        final accountCurrency =
-                            widget.account['currency'] as String? ?? 'PEN';
-                        final displayAmount = isTransfer
-                            ? _amountInAccountCurrency(tx)
-                            : tx['amount'] as num;
-                        final displayCurrency = isTransfer
-                            ? accountCurrency
-                            : tx['currency'] as String? ?? 'PEN';
-                        final isIncome =
-                            tx['type'] == 'INCOME' ||
-                            tx['type'] == 'REIMBURSEMENT';
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              '${isIncome ? '+' : '-'}${_formatCurrency(displayAmount, displayCurrency)}',
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: isIncome
-                                    ? AppColors.pastelMint
-                                    : AppColors.pastelCoral,
-                              ),
-                            ),
-                            if (!isTransfer &&
-                                (tx['currency'] as String? ?? 'PEN') !=
-                                    accountCurrency)
-                              Text(
-                                'Cuenta: ${_format(_amountInAccountCurrency(tx))}',
-                                style: const TextStyle(
-                                  fontSize: 10,
-                                  color: Colors.grey,
-                                ),
-                              ),
-                          ],
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              ),
+            TransactionHistoryList(
+              transactions: transactions,
+              categories: widget.categories,
+              accountCurrency: widget.account['currency'] as String? ?? 'PEN',
+              onTransactionTap: widget.onTransactionTap,
             ),
         ],
       ),
