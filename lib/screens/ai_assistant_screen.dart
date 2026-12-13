@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:intl/intl.dart';
 
 import '../services/ai_assistant_models.dart';
@@ -298,7 +299,30 @@ class _AiAssistantScreenState extends State<AiAssistantScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            SelectableText(reply.answer),
+            MarkdownBody(
+              data: reply.answer,
+              selectable: true,
+              styleSheet: MarkdownStyleSheet(
+                p: Theme.of(context).textTheme.bodyMedium,
+                strong: Theme.of(
+                  context,
+                ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w800),
+                em: Theme.of(
+                  context,
+                ).textTheme.bodyMedium?.copyWith(fontStyle: FontStyle.italic),
+                h1: Theme.of(context).textTheme.titleLarge,
+                h2: Theme.of(context).textTheme.titleMedium,
+                h3: Theme.of(context).textTheme.titleSmall,
+                listBullet: Theme.of(context).textTheme.bodyMedium,
+                blockquote: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                blockquoteDecoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.surface,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+              ),
+            ),
             if (reply.chart != null) ...[
               const SizedBox(height: 12),
               _buildChart(reply.chart!, points),

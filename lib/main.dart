@@ -43,6 +43,7 @@ class _FinanceAppState extends State<FinanceApp> {
   @override
   void initState() {
     super.initState();
+    ApiService.onSessionExpired = _handleSessionExpired;
     _quickActions.setMethodCallHandler((call) async {
       if (call.method == 'quickAction' && call.arguments is String) {
         setState(() => pendingQuickAction = call.arguments as String);
@@ -50,6 +51,17 @@ class _FinanceAppState extends State<FinanceApp> {
     });
     _loadInitialQuickAction();
     checkAuth();
+  }
+
+  void _handleSessionExpired() {
+    if (!mounted) return;
+    setState(() => isAuthenticated = false);
+  }
+
+  @override
+  void dispose() {
+    ApiService.onSessionExpired = null;
+    super.dispose();
   }
 
   Future<void> _loadInitialQuickAction() async {

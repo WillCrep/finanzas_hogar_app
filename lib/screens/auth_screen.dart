@@ -69,7 +69,7 @@ class _AuthScreenState extends State<AuthScreen> {
       }
 
       if (ok) {
-        // El inicio de sesión solo obtiene y guarda el token JWT.
+        // ApiService guarda el token de acceso y el token de renovación.
         // Los datos financieros permanecen exclusivamente en SQLite local.
         await _offerLocalAccountLink(emailCtrl.text.trim());
         widget.onLoginSuccess();

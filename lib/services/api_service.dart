@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -8,6 +9,10 @@ class ApiService {
   // Tu URL de producción en Azure
   static const String baseUrl =
       'https://jolly-mud-018639f0f.7.azurestaticapps.net/api'; //'http://192.168.18.22:7071/api';
+  static const _accessTokenKey = 'jwt_token';
+  static const _refreshTokenKey = 'refresh_token';
+  static http.Client _httpClient = _AuthenticatedClient(http.Client());
+  static void Function()? onSessionExpired;
 
   // Acumulador de Logs para diagnóstico
   static String allLogs = '=== INICIO DEL REGISTRO ===\n';
@@ -38,14 +43,23 @@ class ApiService {
   }
 
   // GESTIÓN DE SESIÓN
-  static Future<void> saveToken(String token) async {
+  static Future<void> saveTokens({
+    required String accessToken,
+    required String refreshToken,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('jwt_token', token.trim());
+    await prefs.setString(_accessTokenKey, accessToken.trim());
+    await prefs.setString(_refreshTokenKey, refreshToken.trim());
   }
 
   static Future<String?> getToken() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getString('jwt_token');
+    return prefs.getString(_accessTokenKey);
+  }
+
+  static Future<String?> getRefreshToken() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_refreshTokenKey);
   }
 
   static Future<void> saveCachedProfile(Map<String, dynamic> profile) async {
@@ -60,9 +74,61 @@ class ApiService {
     return jsonDecode(profile) as Map<String, dynamic>;
   }
 
+  static Future<bool> _saveAuthTokens(String body) async {
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.remove(_accessTokenKey);
+    await preferences.remove(_refreshTokenKey);
+    final decoded = jsonDecode(body);
+    if (decoded is! Map<String, dynamic>) return false;
+    final accessToken = _accessTokenFrom(decoded);
+    final refreshToken = decoded['refreshToken'];
+    if (accessToken is! String ||
+        accessToken.trim().isEmpty ||
+        refreshToken is! String ||
+        refreshToken.trim().isEmpty) {
+      return false;
+    }
+    await saveTokens(accessToken: accessToken, refreshToken: refreshToken);
+    return true;
+  }
+
+  static Object? _accessTokenFrom(Map<String, dynamic> data) {
+    final accessToken = data['accessToken'];
+    if (accessToken is String && accessToken.trim().isNotEmpty) {
+      return accessToken;
+    }
+    return data['token'];
+  }
+
   static Future<void> logout() async {
+    try {
+      final refreshToken = await getRefreshToken();
+      if (refreshToken != null && refreshToken.isNotEmpty) {
+        try {
+          final response = await _httpClient
+              .post(
+                Uri.parse('$baseUrl/bnk/auth/logout'),
+                headers: {'Content-Type': 'application/json'},
+                body: jsonEncode({'refreshToken': refreshToken}),
+              )
+              .timeout(const Duration(seconds: 40));
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            log('Logout HTTP ${response.statusCode}');
+          }
+        } catch (error) {
+          log('Error al cerrar sesión en el servidor: $error');
+        }
+      }
+    } finally {
+      await _clearTokens();
+    }
+  }
+
+  static Future<void> _clearTokens({bool notify = false}) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('jwt_token');
+    await prefs.remove(_accessTokenKey);
+    await prefs.remove(_refreshTokenKey);
+    if (notify) onSessionExpired?.call();
   }
 
   // Asociación exclusivamente local. No se envían datos financieros.
@@ -76,14 +142,13 @@ class ApiService {
     return prefs.getString('local_account_email');
   }
 
-  // =========================================================================
-  // CABECERA ESTÁNDAR ÚNICA PARA TODAS LAS PETICIONES
-  // =========================================================================
-  static Future<Map<String, String>> _getHeaders() async {
-    final token = await getToken();
-    return {'Content-Type': 'application/json', 'x-access-token': token ?? ''};
-  }
+  static Future<Map<String, String>> _getHeaders() async => {
+    'Content-Type': 'application/json',
+  };
 
+  // =========================================================================
+  // CLIENTE HTTP COMÚN PARA LAS PETICIONES DE LA API
+  // =========================================================================
   static Future<Map<String, dynamic>> groqChatCompletion(
     List<Map<String, String>> messages,
   ) async {
@@ -101,7 +166,7 @@ class ApiService {
 
     late final http.Response response;
     try {
-      response = await http
+      response = await _httpClient
           .post(
             Uri.parse('$baseUrl/groq/chat/completions'),
             headers: await _getHeaders(),
@@ -143,6 +208,12 @@ class ApiService {
     return decoded;
   }
 
+  @visibleForTesting
+  static set httpClient(http.Client client) {
+    _httpClient.close();
+    _httpClient = _AuthenticatedClient(client);
+  }
+
   static String? _apiErrorMessage(String body) {
     try {
       final decoded = jsonDecode(body);
@@ -163,7 +234,7 @@ class ApiService {
     final url = '$baseUrl/bnk/auth/login';
     log('POST Login a: $url');
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse(url),
             headers: {'Content-Type': 'application/json'},
@@ -171,11 +242,9 @@ class ApiService {
           )
           .timeout(const Duration(seconds: 40));
 
-      log('Login HTTP ${res.statusCode} -> ${res.body}');
+      log('Login HTTP ${res.statusCode}');
       if (res.statusCode == 200) {
-        final data = jsonDecode(res.body);
-        await saveToken(data['token']);
-        return true;
+        return await _saveAuthTokens(res.body);
       }
     } catch (e, stack) {
       log('Excepción Login: $e\n$stack');
@@ -194,7 +263,7 @@ class ApiService {
     final url = '$baseUrl/bnk/auth/register';
     log('POST Register a: $url');
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse(url),
             headers: {'Content-Type': 'application/json'},
@@ -210,11 +279,9 @@ class ApiService {
           )
           .timeout(const Duration(seconds: 40));
 
-      log('Register HTTP ${res.statusCode} -> ${res.body}');
+      log('Register HTTP ${res.statusCode}');
       if (res.statusCode == 201) {
-        final data = jsonDecode(res.body);
-        await saveToken(data['token']);
-        return true;
+        return await _saveAuthTokens(res.body);
       }
     } catch (e, stack) {
       log('Excepción Register: $e\n$stack');
@@ -227,7 +294,7 @@ class ApiService {
     final url = '$baseUrl/finance/init';
     log('GET Init a: $url');
     try {
-      final res = await http
+      final res = await _httpClient
           .get(Uri.parse(url), headers: await _getHeaders())
           .timeout(const Duration(seconds: 40));
       log('Respuesta /init HTTP ${res.statusCode}: ${res.body}');
@@ -270,7 +337,7 @@ class ApiService {
       ).replace(queryParameters: queryParams);
       log('GET Transactions a: $uri');
 
-      final res = await http
+      final res = await _httpClient
           .get(uri, headers: await _getHeaders())
           .timeout(const Duration(seconds: 40));
       log('Respuesta /transactions HTTP ${res.statusCode} -> ${res.body}');
@@ -298,7 +365,7 @@ class ApiService {
     List<Map<String, dynamic>>? items,
   }) async {
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse('$baseUrl/finance/transactions'),
             headers: await _getHeaders(),
@@ -332,7 +399,7 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse('$baseUrl/finance/accounts'),
             headers: await _getHeaders(),
@@ -359,7 +426,7 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http
+      final res = await _httpClient
           .put(
             Uri.parse('$baseUrl/finance/accounts'),
             headers: await _getHeaders(),
@@ -380,7 +447,7 @@ class ApiService {
 
   static Future<bool> deleteAccount(int accountId) async {
     try {
-      final res = await http
+      final res = await _httpClient
           .delete(
             Uri.parse('$baseUrl/finance/accounts/$accountId'),
             headers: await _getHeaders(),
@@ -395,7 +462,7 @@ class ApiService {
   // 7. PATRIMONIO / INVENTARIO
   static Future<List<dynamic>?> getAssets() async {
     try {
-      final res = await http
+      final res = await _httpClient
           .get(
             Uri.parse('$baseUrl/finance/assets'),
             headers: await _getHeaders(),
@@ -419,7 +486,7 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse('$baseUrl/finance/assets'),
             headers: await _getHeaders(),
@@ -450,7 +517,7 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse('$baseUrl/finance/subscriptions'),
             headers: await _getHeaders(),
@@ -472,7 +539,7 @@ class ApiService {
 
   static Future<List<dynamic>?> getSubscriptions() async {
     try {
-      final res = await http
+      final res = await _httpClient
           .get(
             Uri.parse('$baseUrl/finance/subscriptions'),
             headers: await _getHeaders(),
@@ -495,7 +562,7 @@ class ApiService {
     required bool isSharedHousehold,
   }) async {
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse('$baseUrl/finance/goals'),
             headers: await _getHeaders(),
@@ -516,7 +583,7 @@ class ApiService {
 
   static Future<List<dynamic>?> getSavingsGoals() async {
     try {
-      final res = await http
+      final res = await _httpClient
           .get(
             Uri.parse('$baseUrl/finance/goals'),
             headers: await _getHeaders(),
@@ -533,7 +600,7 @@ class ApiService {
   // 10. BALANCE DEL HOGAR (SPLITWISE)
   static Future<Map<String, dynamic>?> getHouseholdSettlement() async {
     try {
-      final res = await http
+      final res = await _httpClient
           .get(
             Uri.parse('$baseUrl/finance/household/settlement'),
             headers: await _getHeaders(),
@@ -550,7 +617,7 @@ class ApiService {
     required String type,
   }) async {
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse('$baseUrl/finance/categories'),
             headers: await _getHeaders(),
@@ -570,7 +637,7 @@ class ApiService {
     final url = '$baseUrl/finance/scan-receipt';
     log('POST ScanReceipt (${imagesBase64.length} foto/s) a: $url');
     try {
-      final res = await http
+      final res = await _httpClient
           .post(
             Uri.parse(url),
             headers: await _getHeaders(),
@@ -586,6 +653,146 @@ class ApiService {
       log('Excepción en ScanReceipt: $e\n$stack');
     }
     return null;
+  }
+}
+
+class _AuthenticatedClient extends http.BaseClient {
+  _AuthenticatedClient(this._inner);
+
+  final http.Client _inner;
+  Future<bool>? _refreshInProgress;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (!_requiresAuthentication(request.url)) {
+      return _inner.send(request);
+    }
+
+    final retryRequest = _copyRequest(request);
+    await _setAccessToken(request);
+    final response = await _inner.send(request);
+    if (response.statusCode != 401) return response;
+    final responseBody = await response.stream.toBytes();
+
+    if (!await _refreshTokens()) {
+      await ApiService._clearTokens(notify: true);
+      return http.StreamedResponse(
+        Stream.value(responseBody),
+        response.statusCode,
+        contentLength: responseBody.length,
+        request: response.request,
+        headers: response.headers,
+        isRedirect: response.isRedirect,
+        persistentConnection: response.persistentConnection,
+        reasonPhrase: response.reasonPhrase,
+      );
+    }
+
+    await _setAccessToken(retryRequest);
+    final retryResponse = await _inner.send(retryRequest);
+    if (retryResponse.statusCode == 401) {
+      await ApiService._clearTokens(notify: true);
+    }
+    return retryResponse;
+  }
+
+  Future<void> _setAccessToken(http.BaseRequest request) async {
+    request.headers.removeWhere(
+      (key, _) => key.toLowerCase() == 'x-access-token',
+    );
+    final token = await ApiService.getToken();
+    if (token != null && token.isNotEmpty) {
+      request.headers['x-access-token'] = token;
+    }
+  }
+
+  bool _requiresAuthentication(Uri uri) {
+    final baseUri = Uri.parse(ApiService.baseUrl);
+    if (uri.origin != baseUri.origin) return false;
+    final path = uri.path;
+    final basePath = baseUri.path;
+    if (path.startsWith('$basePath/bnk/')) {
+      return !{
+        '$basePath/bnk/auth/login',
+        '$basePath/bnk/auth/register',
+        '$basePath/bnk/auth/refresh',
+        '$basePath/bnk/auth/logout',
+      }.contains(path);
+    }
+    return path.startsWith('$basePath/finance/') ||
+        path == '$basePath/groq/chat/completions';
+  }
+
+  http.Request _copyRequest(http.BaseRequest original) {
+    if (original is! http.Request) {
+      throw StateError('No se puede reintentar este tipo de petición HTTP.');
+    }
+    return http.Request(original.method, original.url)
+      ..headers.addAll(original.headers)
+      ..bodyBytes = original.bodyBytes
+      ..encoding = original.encoding
+      ..followRedirects = original.followRedirects
+      ..maxRedirects = original.maxRedirects
+      ..persistentConnection = original.persistentConnection;
+  }
+
+  Future<bool> _refreshTokens() {
+    final pendingRefresh = _refreshInProgress;
+    if (pendingRefresh != null) return pendingRefresh;
+    final refresh = _performRefresh();
+    _refreshInProgress = refresh;
+    return refresh.whenComplete(() {
+      if (identical(_refreshInProgress, refresh)) {
+        _refreshInProgress = null;
+      }
+    });
+  }
+
+  Future<bool> _performRefresh() async {
+    try {
+      final refreshToken = await ApiService.getRefreshToken();
+      if (refreshToken == null || refreshToken.isEmpty) return false;
+      final response = await _inner
+          .post(
+            Uri.parse('${ApiService.baseUrl}/bnk/auth/refresh'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'refreshToken': refreshToken}),
+          )
+          .timeout(const Duration(seconds: 40));
+      if (response.statusCode != 200) {
+        ApiService.log('Refresh HTTP ${response.statusCode}');
+        return false;
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        ApiService.log('La respuesta de refresh no tiene un formato válido.');
+        return false;
+      }
+      final accessToken = ApiService._accessTokenFrom(decoded);
+      final rotatedRefreshToken = decoded['refreshToken'];
+      if (accessToken is! String ||
+          accessToken.trim().isEmpty ||
+          rotatedRefreshToken is! String ||
+          rotatedRefreshToken.trim().isEmpty) {
+        ApiService.log('La respuesta de refresh no incluyó ambos tokens.');
+        return false;
+      }
+      await ApiService.saveTokens(
+        accessToken: accessToken,
+        refreshToken: rotatedRefreshToken,
+      );
+      return true;
+    } catch (error) {
+      ApiService.log('Error al renovar la sesión: $error');
+      return false;
+    }
+  }
+
+  @override
+  void close() {
+    _inner.close();
+    super.close();
   }
 }
 
