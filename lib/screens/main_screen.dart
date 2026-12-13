@@ -12,9 +12,11 @@ import '../services/financial_summary_service.dart';
 import '../services/automatic_payment_schedule.dart';
 import '../services/card_payment_schedule.dart';
 import '../services/card_installment_calculator.dart';
+import '../services/card_debt_settlement_service.dart';
 import '../services/payment_notification_service.dart';
 import '../services/attachment_service.dart';
 import '../services/exchange_rate_service.dart';
+import '../services/personal_debt_service.dart';
 import 'dart:io';
 import '../theme/app_theme.dart';
 import '../widgets/animated_bank_card.dart';
@@ -1060,7 +1062,9 @@ class _MainScreenState extends State<MainScreen> {
                                     transaction['type'] == 'EXPENSE'
                               ? 'También se eliminarán los abonos registrados para este plan y se corregirá el saldo de la cuenta.'
                               : isReimbursement
-                              ? 'El saldo de la cuenta se corregirá y el monto volverá a quedar pendiente en la deuda.'
+                              ? (transaction['reimbursementDebtId'] != null
+                                    ? 'El saldo de la cuenta se corregirá y el monto volverá a quedar pendiente en la deuda.'
+                                    : 'El saldo de la cuenta se corregirá automáticamente.')
                               : 'El saldo de la cuenta y la división del hogar se recalcularán automáticamente.';
                           final confirmed = await showDialog<bool>(
                             context: context,
@@ -2218,28 +2222,23 @@ class _MainScreenState extends State<MainScreen> {
             ),
           )
         else ...[
-          ...List.generate(
-            dashboardTransactions.length,
-            (idx) {
-              final transaction =
-                  dashboardTransactions[idx] as Map<String, dynamic>;
-              final account = accounts
-                  .cast<Map<String, dynamic>?>()
-                  .firstWhere(
-                    (item) => item?['id'] == transaction['accountId'],
-                    orElse: () => null,
-                  );
-              return AnimatedTransactionTile(
-                transaction: transaction,
-                accountCurrency:
-                    account?['currency'] as String? ??
-                    transaction['currency'] as String? ??
-                    'PEN',
-                index: idx,
-                onTap: () => _showTransactionDetail(transaction),
-              );
-            },
-          ),
+          ...List.generate(dashboardTransactions.length, (idx) {
+            final transaction =
+                dashboardTransactions[idx] as Map<String, dynamic>;
+            final account = accounts.cast<Map<String, dynamic>?>().firstWhere(
+              (item) => item?['id'] == transaction['accountId'],
+              orElse: () => null,
+            );
+            return AnimatedTransactionTile(
+              transaction: transaction,
+              accountCurrency:
+                  account?['currency'] as String? ??
+                  transaction['currency'] as String? ??
+                  'PEN',
+              index: idx,
+              onTap: () => _showTransactionDetail(transaction),
+            );
+          }),
         ],
       ],
     );
@@ -2485,19 +2484,10 @@ class _MainScreenState extends State<MainScreen> {
     final total = (plan['installmentTotal'] as num).toInt();
     final all = await LocalDbService.getLocalTransactions();
     if (!mounted) return;
-    final paid =
-        (plan['installmentPaid'] as num? ?? 0).toInt() +
-        all
-            .where(
-              (tx) =>
-                  tx['installmentPlanId'] == planId &&
-                  tx['type'] == 'INCOME' &&
-                  !(tx['description']?.toString().startsWith(
-                        'Abono histórico',
-                      ) ??
-                      false),
-            )
-            .length;
+    final paid = CardDebtSettlementService.paidInstallmentsCount(
+      plan,
+      all.cast<Map<String, dynamic>>(),
+    );
     if (paid >= total) return;
     final account = accounts.cast<Map<String, dynamic>>().firstWhere(
       (a) => a['id'] == plan['accountId'],
@@ -2585,30 +2575,48 @@ class _MainScreenState extends State<MainScreen> {
       }
     }
     if (!mounted) return;
-    await LocalDbService.insertLocalTransaction(
-      accountId: plan['accountId'] as int,
-      categoryId: null,
-      accountName: account['name'] as String,
-      categoryName: 'Abono de tarjeta',
-      amount: amount,
-      type: 'INCOME',
+    final annualTea =
+        (plan['installmentTea'] as num?)?.toDouble() ??
+        (account['installmentTea'] as num? ?? 0).toDouble();
+    final principalBeforePayment =
+        CardDebtSettlementService.estimatedRemainingPrincipal(
+          plan: plan,
+          transactions: all.cast<Map<String, dynamic>>(),
+          fallbackAnnualTeaPercent: annualTea,
+        );
+    final interestAmount = CardInstallmentCalculator.installmentInterest(
+      principal: principalBeforePayment,
+      annualTeaPercent: annualTea,
+    );
+    var principalAfterPayment =
+        principalBeforePayment + interestAmount - amount;
+    if (principalAfterPayment < 0) principalAfterPayment = 0;
+    principalAfterPayment = (principalAfterPayment * 100).roundToDouble() / 100;
+    final accountInterestAmount = accountAmount / amount * interestAmount;
+    await LocalDbService.recordCardDebtPayment(
+      cardAccountId: plan['accountId'] as int,
+      paymentCurrency: installmentCurrency,
+      paymentAmount: amount,
+      cardPaymentAccountAmount: accountAmount,
+      debtAdjustmentAmount: interestAmount,
+      cardAdjustmentAccountAmount: accountInterestAmount,
+      settlementInstallmentPlanId: planId,
+      installmentPrincipalBalanceAfterPayment: principalAfterPayment,
       date: paymentDateString,
       description:
           'Abono cuota ${paid + 1}/$total • ${plan['description'] ?? 'Compra en cuotas'}',
-      isHouseholdExpense: false,
+      adjustmentDescription:
+          'Interés cuota ${paid + 1}/$total • ${plan['description'] ?? 'Compra en cuotas'}',
       householdId: localHouseholdProfile!['id'] as String,
       memberId: member['id'] as String,
       paidBy: member['name'] as String,
-      currency: installmentCurrency,
-      accountAmount: accountAmount,
-      exchangeRate: exchangeRate,
+      cardExchangeRate: exchangeRate,
       exchangeRateSource: exchangeRateSource,
       exchangeRateProvider: exchangeRateQuote?.provider,
       exchangeRateDate: exchangeRateQuote?.date
           .toIso8601String()
           .split('T')
           .first,
-      installmentPlanId: planId,
     );
     await loadLocalData();
   }
@@ -2634,6 +2642,21 @@ class _MainScreenState extends State<MainScreen> {
                   ? plan['installmentOriginalAmount'] as num
                   : plan['installmentAmount'] as num)
               .toStringAsFixed(2),
+    );
+    final all = allTransactions.cast<Map<String, dynamic>>();
+    final annualTea =
+        (plan['installmentTea'] as num?)?.toDouble() ??
+        (account['installmentTea'] as num? ?? 0).toDouble();
+    final estimatedPrincipal =
+        CardDebtSettlementService.estimatedRemainingPrincipal(
+          plan: plan,
+          transactions: all,
+          fallbackAnnualTeaPercent: annualTea,
+        );
+    final principalCtrl = TextEditingController(
+      text: plan['installmentPrincipalRemaining'] is num
+          ? (plan['installmentPrincipalRemaining'] as num).toStringAsFixed(2)
+          : '',
     );
     final saved = await showDialog<bool>(
       context: context,
@@ -2661,6 +2684,17 @@ class _MainScreenState extends State<MainScreen> {
                 labelText: 'Monto de cada cuota ($installmentCurrency)',
               ),
             ),
+            TextField(
+              controller: principalCtrl,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: InputDecoration(
+                labelText: 'Capital pendiente real ($installmentCurrency)',
+                helperText:
+                    'Opcional. Estimado actual: ${_format(estimatedPrincipal, installmentCurrency)}. Ingresa aquí el capital confirmado por el banco.',
+              ),
+            ),
           ],
         ),
         actions: [
@@ -2679,7 +2713,20 @@ class _MainScreenState extends State<MainScreen> {
     final total = int.tryParse(totalCtrl.text) ?? 0;
     final paid = int.tryParse(paidCtrl.text) ?? 0;
     final amount = double.tryParse(amountCtrl.text.replaceAll(',', '.')) ?? 0;
-    if (total < 2 || paid < 0 || paid > total || amount <= 0) return;
+    final principalText = principalCtrl.text.trim().replaceAll(',', '.');
+    final principalRemaining = principalText.isEmpty
+        ? null
+        : double.tryParse(principalText);
+    if (total < 2 ||
+        paid < 0 ||
+        paid > total ||
+        amount <= 0 ||
+        (principalText.isNotEmpty &&
+            (principalRemaining == null ||
+                !principalRemaining.isFinite ||
+                principalRemaining < 0))) {
+      return;
+    }
     final conversionFactor = hasOriginalInstallmentAmount
         ? ((plan['exchangeRate'] as num?)?.toDouble() ?? 1)
         : 1;
@@ -2690,6 +2737,8 @@ class _MainScreenState extends State<MainScreen> {
       accountAmount: amount * conversionFactor,
       originalAmount: amount,
       currency: installmentCurrency,
+      annualTeaPercent: annualTea,
+      principalRemaining: principalRemaining,
     );
     await loadLocalData();
   }
@@ -2709,57 +2758,60 @@ class _MainScreenState extends State<MainScreen> {
       );
     }
     return balances.map(
-      (currency, balance) =>
-          MapEntry(currency, balance.clamp(0, double.infinity).toDouble()),
+      (currency, balance) => MapEntry(
+        currency,
+        balance < 0.005 ? 0.0 : (balance * 100).roundToDouble() / 100,
+      ),
     );
   }
 
-  double _estimatedMonthlyCardPayment(
+  List<Map<String, dynamic>> _monthlyCardPaymentDetails(
     int accountId,
     DateTime cutoff,
     String currency,
   ) {
     final periodStart = CardPaymentSchedule.periodStart(cutoff);
     final cutoffDate = cutoff.toIso8601String().split('T')[0];
-    final cardTransactions = allTransactions.where(
-      (tx) => tx['accountId'] == accountId,
-    );
     final account = accounts.cast<Map<String, dynamic>?>().firstWhere(
       (item) => item?['id'] == accountId,
       orElse: () => null,
     );
-    var total = 0.0;
-    for (final tx in cardTransactions) {
+    final details = <Map<String, dynamic>>[];
+    for (final tx in allTransactions.where(
+      (transaction) => transaction['accountId'] == accountId,
+    )) {
       if (tx['type'] != 'EXPENSE' ||
-          (tx['date'] as String).compareTo(cutoffDate) > 0) {
+          ((tx['date'] as String?)?.compareTo(cutoffDate) ?? 1) > 0) {
         continue;
       }
       final planId = tx['installmentPlanId'] as String?;
-      if (planId != null && tx['installmentAmount'] != null) {
+      if (planId != null) {
+        if (tx['installmentAmount'] == null) continue;
         final plan = tx;
         final planCurrency =
             plan['installmentCurrency'] as String? ??
             account?['currency'] as String? ??
             'PEN';
-        final paid =
-            (plan['installmentPaid'] as num? ?? 0).toInt() +
-            allTransactions
-                .where(
-                  (payment) =>
-                      payment['installmentPlanId'] == planId &&
-                      payment['type'] == 'INCOME' &&
-                      !(payment['description']?.toString().startsWith(
-                            'Abono histórico',
-                          ) ??
-                          false),
-                )
-                .length;
+        final paid = CardDebtSettlementService.paidInstallmentsCount(
+          plan,
+          allTransactions.cast<Map<String, dynamic>>(),
+        );
         final installments = (plan['installmentTotal'] as num? ?? 0).toInt();
         if (paid < installments && planCurrency == currency) {
-          total +=
-              ((plan['installmentOriginalAmount'] as num?) ??
-                      (plan['installmentAmount'] as num))
-                  .toDouble();
+          details.add({
+            'title': plan['description']?.toString().isNotEmpty == true
+                ? plan['description'].toString()
+                : 'Compra en cuotas',
+            'subtitle':
+                'Cuota ${paid + 1}/$installments • ${installments - paid} cuotas pendientes',
+            'amount':
+                ((plan['installmentOriginalAmount'] as num?) ??
+                        (plan['installmentAmount'] as num))
+                    .toDouble(),
+            'currency': planCurrency,
+            'sourceDate': plan['date'],
+            'sourceId': plan['id'],
+          });
         }
       } else {
         final transactionDate = DateTime.tryParse(tx['date'] as String? ?? '');
@@ -2767,10 +2819,59 @@ class _MainScreenState extends State<MainScreen> {
             !transactionDate.isBefore(periodStart) &&
             !transactionDate.isAfter(cutoff) &&
             (tx['currency'] as String? ?? 'PEN') == currency) {
-          total += (tx['amount'] as num).toDouble();
+          final transactionDescription =
+              tx['description']?.toString().trim() ?? '';
+          final category = tx['category']?.toString().trim() ?? '';
+          details.add({
+            'title': transactionDescription.isNotEmpty
+                ? transactionDescription
+                : 'Gasto de tarjeta',
+            'subtitle': [
+              DateFormat('dd/MM/yyyy').format(transactionDate),
+              if (category.isNotEmpty) category,
+            ].join(' • '),
+            'amount': (tx['amount'] as num).toDouble(),
+            'currency': currency,
+            'sourceDate': tx['date'],
+            'sourceId': tx['id'],
+          });
         }
       }
     }
+    final latestFullPayment =
+        CardDebtSettlementService.latestFullPaymentTransaction(
+          accountId: accountId,
+          currency: currency,
+          throughDate: DateTime.now(),
+          transactions: allTransactions.cast<Map<String, dynamic>>(),
+        );
+    if (latestFullPayment != null) {
+      final paidThroughDate = latestFullPayment['date'] as String? ?? '';
+      final paidThroughId = (latestFullPayment['id'] as num?)?.toInt() ?? 0;
+      details.removeWhere((detail) {
+        final itemDate = detail['sourceDate'] as String? ?? '';
+        final itemId = (detail['sourceId'] as num?)?.toInt() ?? 0;
+        return itemDate.compareTo(paidThroughDate) < 0 ||
+            (itemDate == paidThroughDate && itemId <= paidThroughId);
+      });
+    }
+    for (final detail in details) {
+      detail.remove('sourceDate');
+      detail.remove('sourceId');
+    }
+    return details;
+  }
+
+  double _estimatedMonthlyCardPayment(
+    int accountId,
+    DateTime cutoff,
+    String currency,
+  ) {
+    final total = _monthlyCardPaymentDetails(accountId, cutoff, currency)
+        .fold<double>(
+          0,
+          (sum, detail) => sum + (detail['amount'] as num).toDouble(),
+        );
     return total
         .clamp(0, _creditCardDebtByCurrency(accountId)[currency] ?? 0)
         .toDouble();
@@ -2949,6 +3050,554 @@ class _MainScreenState extends State<MainScreen> {
     setModalState(() {});
   }
 
+  List<Map<String, dynamic>> _eligibleCardPaymentSourceAccounts({
+    required int cardAccountId,
+    required String paymentCurrency,
+  }) {
+    final eligible = accounts.cast<Map<String, dynamic>>().where((account) {
+      if (account['id'] == cardAccountId) return false;
+      final sourceCurrency = account['currency'] as String? ?? 'PEN';
+      final multiCurrency =
+          account['multiCurrency'] == 1 || account['multiCurrency'] == true;
+      return ExchangeRateService.accountSupportsCurrency(
+            accountCurrency: sourceCurrency,
+            transactionCurrency: paymentCurrency,
+            multiCurrency: multiCurrency,
+          ) ||
+          ExchangeRateService.supportsConversion(
+            from: paymentCurrency,
+            to: sourceCurrency,
+          );
+    }).toList();
+    eligible.sort((a, b) {
+      final aCredit = (a['type'] as String? ?? '').toLowerCase().contains(
+        'crédito',
+      );
+      final bCredit = (b['type'] as String? ?? '').toLowerCase().contains(
+        'crédito',
+      );
+      if (aCredit != bCredit) return aCredit ? 1 : -1;
+      final aSameCurrency =
+          (a['currency'] as String? ?? 'PEN').toUpperCase() ==
+          paymentCurrency.toUpperCase();
+      final bSameCurrency =
+          (b['currency'] as String? ?? 'PEN').toUpperCase() ==
+          paymentCurrency.toUpperCase();
+      if (aSameCurrency != bSameCurrency) return aSameCurrency ? -1 : 1;
+      return (a['name'] as String? ?? '').compareTo(b['name'] as String? ?? '');
+    });
+    return eligible;
+  }
+
+  int? _defaultCardPaymentSourceAccountId(
+    List<Map<String, dynamic>> sources,
+    String paymentCurrency,
+  ) {
+    final nonCredit = sources.where(
+      (account) =>
+          !(account['type'] as String? ?? '').toLowerCase().contains('crédito'),
+    );
+    if (nonCredit.isNotEmpty) return nonCredit.first['id'] as int;
+    return null;
+  }
+
+  List<Map<String, dynamic>> _pendingPlansForCard(
+    int cardAccountId,
+    String currency,
+  ) {
+    final card = accounts.cast<Map<String, dynamic>?>().firstWhere(
+      (account) => account?['id'] == cardAccountId,
+      orElse: () => null,
+    );
+    final cardCurrency = card?['currency'] as String? ?? 'PEN';
+    final txList = allTransactions.cast<Map<String, dynamic>>();
+    return _creditInstallmentPlans().where((plan) {
+      if (plan['accountId'] != cardAccountId) return false;
+      final planCurrency = CardDebtSettlementService.installmentCurrency(
+        plan,
+        cardCurrency,
+      );
+      if (planCurrency.toUpperCase() != currency.toUpperCase()) return false;
+      return CardDebtSettlementService.pendingInstallmentsCount(plan, txList) >
+          0;
+    }).toList();
+  }
+
+  Widget _buildCardPaymentSourceSelector({
+    required List<Map<String, dynamic>> sourceAccounts,
+    required int? selectedSourceAccountId,
+    required String cardName,
+    required ValueChanged<int?> onChanged,
+  }) {
+    final selectedSource = sourceAccounts
+        .cast<Map<String, dynamic>?>()
+        .firstWhere(
+          (account) => account?['id'] == selectedSourceAccountId,
+          orElse: () => null,
+        );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        DropdownButtonFormField<int?>(
+          key: ValueKey('card-source-${selectedSource?['id']}'),
+          initialValue: selectedSource == null ? null : selectedSourceAccountId,
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: 'Desde qué cuenta pago',
+            prefixIcon: Icon(Icons.account_balance_wallet_outlined),
+          ),
+          items: [
+            const DropdownMenuItem<int?>(
+              value: null,
+              child: Text('Sin cuenta origen (solo tarjeta)'),
+            ),
+            ...sourceAccounts.map((account) {
+              final curr = account['currency'] as String? ?? 'PEN';
+              final bal = (account['balance'] as num? ?? 0).toDouble();
+              return DropdownMenuItem<int?>(
+                value: account['id'] as int,
+                child: Text(
+                  '${account['name']} • $curr (${_format(bal, curr)})',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              );
+            }),
+          ],
+          onChanged: onChanged,
+        ),
+        const SizedBox(height: 4),
+        Text(
+          selectedSource != null
+              ? 'Se descontará el pago de ${selectedSource['name']} y se abonará a $cardName.'
+              : 'Solo registrará el abono en $cardName sin descontar saldo de otra cuenta.',
+          style: const TextStyle(fontSize: 12, color: Colors.grey),
+        ),
+      ],
+    );
+  }
+
+  Future<bool> _executeCardDebtPayment({
+    required BuildContext modalContext,
+    required Map<String, dynamic> cardAccount,
+    required int? sourceAccountId,
+    required String paymentCurrency,
+    required double paymentAmount,
+    required double debtAdjustmentAmount,
+    required String description,
+    String? adjustmentDescription,
+    String? manualRateText,
+    List<String> settledPlanIds = const [],
+    String? settlementInstallmentPlanId,
+    double? installmentPrincipalBalanceAfterPayment,
+  }) async {
+    final profile = localHouseholdProfile!;
+    final memberId =
+        profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
+    final member = (profile['members'] as List<Map<String, dynamic>>)
+        .firstWhere((m) => m['id'] == memberId);
+    final cardAccountId = cardAccount['id'] as int;
+    final cardCurrency = cardAccount['currency'] as String? ?? 'PEN';
+    final sourceAccount = sourceAccountId == null
+        ? null
+        : accounts.cast<Map<String, dynamic>?>().firstWhere(
+            (account) => account?['id'] == sourceAccountId,
+            orElse: () => null,
+          );
+    final sourceCurrency =
+        sourceAccount?['currency'] as String? ?? paymentCurrency;
+    final needsCardConversion =
+        cardCurrency.toUpperCase() != paymentCurrency.toUpperCase();
+    final needsSourceConversion =
+        sourceAccount != null &&
+        sourceCurrency.toUpperCase() != paymentCurrency.toUpperCase();
+
+    final paymentDate = DateTime.now();
+    double? usdToPen;
+    var exchangeRateSource = 'SAME_CURRENCY';
+    ExchangeRateQuote? exchangeRateQuote;
+
+    if (needsCardConversion || needsSourceConversion) {
+      final cleanedRate = (manualRateText ?? '').trim().replaceAll(',', '.');
+      if (cleanedRate.isNotEmpty) {
+        final parsed = double.tryParse(cleanedRate);
+        if (parsed == null || !parsed.isFinite || parsed <= 0) {
+          if (modalContext.mounted) {
+            ScaffoldMessenger.of(modalContext).showSnackBar(
+              const SnackBar(
+                content: Text('Ingresa un tipo de cambio USD/PEN válido.'),
+              ),
+            );
+          }
+          return false;
+        }
+        usdToPen = parsed;
+        exchangeRateSource = 'MANUAL';
+      } else {
+        try {
+          exchangeRateQuote = await ExchangeRateService.getUsdToPenQuote(
+            date: paymentDate,
+          );
+          usdToPen = exchangeRateQuote.usdToPen;
+          exchangeRateSource = 'DAILY';
+        } catch (error) {
+          if (modalContext.mounted) {
+            ScaffoldMessenger.of(modalContext).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'No se pudo obtener el cambio del día ($error). Puedes ingresar el tipo de cambio manualmente.',
+                ),
+              ),
+            );
+          }
+          return false;
+        }
+      }
+    }
+
+    double convertToCurrency(double value, String targetCurrency) {
+      if (value <= 0 ||
+          targetCurrency.toUpperCase() == paymentCurrency.toUpperCase()) {
+        return value;
+      }
+      return ExchangeRateService.convert(
+        amount: value,
+        from: paymentCurrency,
+        to: targetCurrency,
+        usdToPen: usdToPen!,
+      );
+    }
+
+    final cardPaymentAccountAmount = convertToCurrency(
+      paymentAmount,
+      cardCurrency,
+    );
+    final sourcePaymentAccountAmount = sourceAccount == null
+        ? null
+        : convertToCurrency(paymentAmount, sourceCurrency);
+    final cardAdjustmentAccountAmount = debtAdjustmentAmount.abs() <= 0.005
+        ? 0.0
+        : convertToCurrency(debtAdjustmentAmount.abs(), cardCurrency);
+    final cardExchangeRate = needsCardConversion
+        ? (paymentAmount > 0
+              ? cardPaymentAccountAmount / paymentAmount
+              : cardAdjustmentAccountAmount / debtAdjustmentAmount.abs())
+        : null;
+    final sourceExchangeRate =
+        needsSourceConversion &&
+            paymentAmount > 0 &&
+            sourcePaymentAccountAmount != null
+        ? sourcePaymentAccountAmount / paymentAmount
+        : null;
+
+    if (!modalContext.mounted) return false;
+    await LocalDbService.recordCardDebtPayment(
+      cardAccountId: cardAccountId,
+      sourceAccountId: sourceAccountId,
+      paymentCurrency: paymentCurrency,
+      paymentAmount: paymentAmount,
+      cardPaymentAccountAmount: cardPaymentAccountAmount,
+      sourcePaymentAccountAmount: sourcePaymentAccountAmount,
+      debtAdjustmentAmount: debtAdjustmentAmount,
+      cardAdjustmentAccountAmount: cardAdjustmentAccountAmount,
+      date: paymentDate.toIso8601String().split('T')[0],
+      description: description,
+      adjustmentDescription: adjustmentDescription,
+      householdId: profile['id'] as String,
+      memberId: memberId,
+      paidBy: member['name'] as String,
+      cardExchangeRate: cardExchangeRate,
+      sourceExchangeRate: sourceExchangeRate,
+      exchangeRateSource: exchangeRateSource,
+      exchangeRateProvider: exchangeRateQuote?.provider,
+      exchangeRateDate: exchangeRateQuote?.date
+          .toIso8601String()
+          .split('T')
+          .first,
+      settledPlanIds: settledPlanIds,
+      settlementInstallmentPlanId: settlementInstallmentPlanId,
+      installmentPrincipalBalanceAfterPayment:
+          installmentPrincipalBalanceAfterPayment,
+    );
+    return true;
+  }
+
+  Future<void> _liquidateInstallmentPlan(Map<String, dynamic> plan) async {
+    final planId = plan['installmentPlanId'] as String;
+    final txList = allTransactions.cast<Map<String, dynamic>>();
+    final total = (plan['installmentTotal'] as num).toInt();
+    final pending = CardDebtSettlementService.pendingInstallmentsCount(
+      plan,
+      txList,
+    );
+    if (pending <= 0) return;
+
+    final cardAccount = accounts.cast<Map<String, dynamic>>().firstWhere(
+      (a) => a['id'] == plan['accountId'],
+    );
+    final cardId = cardAccount['id'] as int;
+    final cardCurrency = cardAccount['currency'] as String? ?? 'PEN';
+    final installmentCurrency = CardDebtSettlementService.installmentCurrency(
+      plan,
+      cardCurrency,
+    );
+    if (!ExchangeRateService.accountSupportsCurrency(
+      accountCurrency: cardCurrency,
+      transactionCurrency: installmentCurrency,
+      multiCurrency:
+          cardAccount['multiCurrency'] == 1 ||
+          cardAccount['multiCurrency'] == true,
+    )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'La cuenta ya no admite movimientos en $installmentCurrency.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final debtBalances = _creditCardDebtByCurrency(cardId);
+    final currentCardDebt = debtBalances[installmentCurrency] ?? 0;
+    final cardTxInCurrency = txList.where(
+      (tx) =>
+          tx['accountId'] == cardId &&
+          (tx['currency'] as String? ?? cardCurrency).toUpperCase() ==
+              installmentCurrency.toUpperCase(),
+    );
+    final planRemainingDebt = CardDebtSettlementService.planRemainingLedgerDebt(
+      currentCardDebt: currentCardDebt,
+      plan: plan,
+      transactions: cardTxInCurrency,
+    );
+    final otherCardDebt = CardDebtSettlementService.otherCardDebtForPlan(
+      currentCardDebt: currentCardDebt,
+      plan: plan,
+      transactions: cardTxInCurrency,
+    );
+    final annualTea =
+        (plan['installmentTea'] as num?)?.toDouble() ??
+        (cardAccount['installmentTea'] as num? ?? 0).toDouble();
+    final estimatedPrincipal =
+        CardDebtSettlementService.estimatedRemainingPrincipal(
+          plan: plan,
+          transactions: txList,
+          fallbackAnnualTeaPercent: annualTea,
+        );
+
+    final payoffCtrl = TextEditingController(
+      text: estimatedPrincipal.toStringAsFixed(2),
+    );
+    final manualRateCtrl = TextEditingController();
+    final sourceAccounts = _eligibleCardPaymentSourceAccounts(
+      cardAccountId: cardId,
+      paymentCurrency: installmentCurrency,
+    );
+    int? selectedSourceAccountId = _defaultCardPaymentSourceAccountId(
+      sourceAccounts,
+      installmentCurrency,
+    );
+
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setM) {
+          final parsedPayoff =
+              double.tryParse(payoffCtrl.text.replaceAll(',', '.')) ?? 0;
+          final calculation =
+              CardDebtSettlementService.computePlanOnlyLiquidation(
+                planRemainingDebt: estimatedPrincipal,
+                recordedPlanDebt: planRemainingDebt,
+                paymentAmount: parsedPayoff,
+              );
+          final sourceAccount = selectedSourceAccountId == null
+              ? null
+              : sourceAccounts.cast<Map<String, dynamic>?>().firstWhere(
+                  (a) => a?['id'] == selectedSourceAccountId,
+                  orElse: () => null,
+                );
+          final sourceCurrency =
+              sourceAccount?['currency'] as String? ?? installmentCurrency;
+          final needsExchangeRate =
+              cardCurrency.toUpperCase() != installmentCurrency.toUpperCase() ||
+              (sourceAccount != null &&
+                  sourceCurrency.toUpperCase() !=
+                      installmentCurrency.toUpperCase());
+          final isValid = parsedPayoff > 0 && parsedPayoff.isFinite;
+          final planTitle = plan['description']?.toString().isNotEmpty == true
+              ? plan['description'].toString()
+              : 'Compra en cuotas';
+
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.only(
+                left: 20,
+                right: 20,
+                top: 18,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: Material(
+                color: Theme.of(ctx).cardColor,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(24),
+                ),
+                child: SingleChildScrollView(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Liquidar cuotas pendientes',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '$planTitle • ${cardAccount['name']} • $pending de $total cuotas pendientes',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.grey,
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        _buildCardPaymentSourceSelector(
+                          sourceAccounts: sourceAccounts,
+                          selectedSourceAccountId: selectedSourceAccountId,
+                          cardName: cardAccount['name'] as String,
+                          onChanged: (value) =>
+                              setM(() => selectedSourceAccountId = value),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: payoffCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true,
+                          ),
+                          onChanged: (_) => setM(() {}),
+                          decoration: InputDecoration(
+                            labelText:
+                                'Capital de liquidación ($installmentCurrency)',
+                            helperText:
+                                'Se estima el capital pendiente, no la suma de cuotas futuras. Usa el monto exacto de “Dirigir pago” si difiere; el ajuste solo cuadra el saldo registrado, no añade intereses futuros.',
+                            prefixIcon: const Icon(Icons.payments_outlined),
+                          ),
+                        ),
+                        if (needsExchangeRate) ...[
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: manualRateCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: const InputDecoration(
+                              labelText: 'Tipo de cambio USD/PEN (opcional)',
+                              hintText: 'Vacío = usar cambio del día',
+                              prefixIcon: Icon(Icons.currency_exchange),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 14),
+                        Card(
+                          color: AppColors.pastelHoney.withValues(alpha: 0.12),
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              children: [
+                                _paymentSimulationRow(
+                                  'Capital pendiente estimado (sin intereses futuros)',
+                                  calculation.currentDebt,
+                                  currency: installmentCurrency,
+                                ),
+                                if (calculation.hasAdjustment)
+                                  _paymentSimulationRow(
+                                    'Ajuste para cuadrar el saldo registrado',
+                                    calculation.adjustmentAmount,
+                                    currency: installmentCurrency,
+                                    showSigned: true,
+                                  ),
+                                _paymentSimulationRow(
+                                  'Pago de liquidación',
+                                  calculation.paymentAmount,
+                                  currency: installmentCurrency,
+                                ),
+                                const Divider(),
+                                _paymentSimulationRow(
+                                  'Deuda restante de este plan',
+                                  calculation.debtAfterPayment,
+                                  currency: installmentCurrency,
+                                  emphasize: true,
+                                ),
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    otherCardDebt > 0.005
+                                        ? 'El plan "$planTitle" quedará en $total/$total pagadas. Otras deudas de ${cardAccount['name']} (${_format(otherCardDebt, installmentCurrency)}) se mantienen sin cambios.'
+                                        : 'El plan "$planTitle" quedará marcado como $total/$total pagadas.',
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      color: Colors.grey,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: isValid
+                                ? () async {
+                                    final ok = await _executeCardDebtPayment(
+                                      modalContext: ctx,
+                                      cardAccount: cardAccount,
+                                      sourceAccountId: selectedSourceAccountId,
+                                      paymentCurrency: installmentCurrency,
+                                      paymentAmount: calculation.paymentAmount,
+                                      debtAdjustmentAmount:
+                                          calculation.adjustmentAmount,
+                                      description:
+                                          'Liquidación de cuotas • $planTitle',
+                                      adjustmentDescription:
+                                          'Ajuste de saldo según pago dirigido • $planTitle',
+                                      manualRateText: manualRateCtrl.text,
+                                      settledPlanIds: [planId],
+                                      settlementInstallmentPlanId: planId,
+                                      installmentPrincipalBalanceAfterPayment:
+                                          0,
+                                    );
+                                    if (!ok) return;
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                    await loadLocalData();
+                                  }
+                                : null,
+                            icon: const Icon(Icons.done_all_outlined),
+                            label: Text(
+                              isValid
+                                  ? 'Liquidar cuotas por ${_format(calculation.paymentAmount, installmentCurrency)}'
+                                  : 'Revisa los montos ingresados',
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _showCardPaymentSimulator() async {
     final creditCards = accounts
         .where(
@@ -2981,7 +3630,51 @@ class _MainScreenState extends State<MainScreen> {
         creditCards.first['currency'] as String? ?? 'PEN';
     var paymentMode = 'MONTHLY';
     var cutoffDate = _defaultStatementDate(creditCards.first, DateTime.now());
+    final initialDebt =
+        _creditCardDebtByCurrency(selectedAccountId)[selectedPaymentCurrency] ??
+        0;
     final amountCtrl = TextEditingController();
+    final targetDebtCtrl = TextEditingController(
+      text: initialDebt.toStringAsFixed(2),
+    );
+    final manualRateCtrl = TextEditingController();
+    var adjustDebtEnabled = false;
+    var selectedSourceAccountId = _defaultCardPaymentSourceAccountId(
+      _eligibleCardPaymentSourceAccounts(
+        cardAccountId: selectedAccountId,
+        paymentCurrency: selectedPaymentCurrency,
+      ),
+      selectedPaymentCurrency,
+    );
+    var settledPlanIds = _pendingPlansForCard(
+      selectedAccountId,
+      selectedPaymentCurrency,
+    ).map((plan) => plan['installmentPlanId'] as String).toSet();
+
+    void syncForCardOrCurrencyChange() {
+      final currentDebt =
+          _creditCardDebtByCurrency(
+            selectedAccountId,
+          )[selectedPaymentCurrency] ??
+          0;
+      targetDebtCtrl.text = currentDebt.toStringAsFixed(2);
+      amountCtrl.clear();
+      adjustDebtEnabled = false;
+      final sources = _eligibleCardPaymentSourceAccounts(
+        cardAccountId: selectedAccountId,
+        paymentCurrency: selectedPaymentCurrency,
+      );
+      selectedSourceAccountId = _defaultCardPaymentSourceAccountId(
+        sources,
+        selectedPaymentCurrency,
+      );
+      settledPlanIds = _pendingPlansForCard(
+        selectedAccountId,
+        selectedPaymentCurrency,
+      ).map((plan) => plan['installmentPlanId'] as String).toSet();
+    }
+
+    if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -3014,6 +3707,11 @@ class _MainScreenState extends State<MainScreen> {
             cutoffDate,
             selectedPaymentCurrency,
           );
+          final monthlyPaymentDetails = _monthlyCardPaymentDetails(
+            selectedAccountId,
+            cutoffDate,
+            selectedPaymentCurrency,
+          );
           final informedMinimum = _cardMinimumPaymentAmount(
             selectedAccount,
             cutoffDate,
@@ -3029,15 +3727,92 @@ class _MainScreenState extends State<MainScreen> {
           );
           final minimumPayment = informedMinimum ?? estimatedMinimum;
           final minimumIsInformed = informedMinimum != null;
-          final suggested = paymentMode == 'TOTAL'
-              ? debt
+
+          final parsedTargetDebt = (paymentMode == 'TOTAL' || adjustDebtEnabled)
+              ? (double.tryParse(targetDebtCtrl.text.replaceAll(',', '.')) ??
+                    debt)
+              : debt;
+          final rawCustomPayment = paymentMode == 'TOTAL'
+              ? parsedTargetDebt
               : paymentMode == 'MONTHLY'
               ? monthly
               : paymentMode == 'MINIMUM'
               ? minimumPayment
-              : double.tryParse(amountCtrl.text) ?? 0;
-          final after = (debt - suggested).clamp(0, double.infinity).toDouble();
-          final isValid = suggested > 0 && suggested <= debt + 0.01;
+              : (double.tryParse(amountCtrl.text.replaceAll(',', '.')) ?? 0);
+          final simulation = CardDebtSettlementService.computeTotalPayoff(
+            currentDebt: debt,
+            targetTotalDebt: parsedTargetDebt,
+            customPaymentAmount: rawCustomPayment,
+          );
+
+          final sourceAccounts = _eligibleCardPaymentSourceAccounts(
+            cardAccountId: selectedAccountId,
+            paymentCurrency: selectedPaymentCurrency,
+          );
+          final selectedSource = selectedSourceAccountId == null
+              ? null
+              : sourceAccounts.cast<Map<String, dynamic>?>().firstWhere(
+                  (account) => account?['id'] == selectedSourceAccountId,
+                  orElse: () => null,
+                );
+          final sourceCurrency =
+              selectedSource?['currency'] as String? ?? selectedPaymentCurrency;
+          final needsExchangeRate =
+              accountCurrency.toUpperCase() !=
+                  selectedPaymentCurrency.toUpperCase() ||
+              (selectedSource != null &&
+                  sourceCurrency.toUpperCase() !=
+                      selectedPaymentCurrency.toUpperCase());
+          final pendingPlans = _pendingPlansForCard(
+            selectedAccountId,
+            selectedPaymentCurrency,
+          );
+          final cardTransactionsInCurrency = allTransactions
+              .cast<Map<String, dynamic>>()
+              .where(
+                (tx) =>
+                    tx['accountId'] == selectedAccountId &&
+                    (tx['currency'] as String? ?? accountCurrency)
+                            .toUpperCase() ==
+                        selectedPaymentCurrency.toUpperCase(),
+              );
+          final planBalances = <String, double>{};
+          for (final plan in pendingPlans) {
+            final id = plan['installmentPlanId'] as String;
+            planBalances[id] =
+                CardDebtSettlementService.planRemainingLedgerDebt(
+                  currentCardDebt: debt,
+                  plan: plan,
+                  transactions: cardTransactionsInCurrency,
+                );
+          }
+          final planDebtTotal = planBalances.values.fold<double>(
+            0,
+            (sum, amount) => sum + amount,
+          );
+          final otherCardDebt = (debt - planDebtTotal)
+              .clamp(0, debt)
+              .toDouble();
+          final exceedsTargetDebt =
+              rawCustomPayment > simulation.targetDebt + 0.01;
+          final canSettlePlansOnly =
+              paymentMode == 'TOTAL' &&
+              settledPlanIds.isNotEmpty &&
+              simulation.paymentAmount == 0;
+          final isValid =
+              ((simulation.paymentAmount > 0 && !exceedsTargetDebt) ||
+                  (simulation.paymentAmount == 0 && simulation.hasAdjustment) ||
+                  canSettlePlansOnly) &&
+              parsedTargetDebt >= 0;
+
+          final actionLabel = simulation.paymentAmount > 0
+              ? (simulation.hasAdjustment
+                    ? 'Ajustar y abonar ${_format(simulation.paymentAmount, selectedPaymentCurrency)}'
+                    : 'Registrar abono de ${_format(simulation.paymentAmount, selectedPaymentCurrency)}')
+              : simulation.hasAdjustment
+              ? 'Guardar ajuste de deuda'
+              : 'Indica un monto válido';
+
           return SafeArea(
             child: Padding(
               padding: EdgeInsets.only(
@@ -3058,7 +3833,7 @@ class _MainScreenState extends State<MainScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         const Text(
-                          'Simular pago de tarjeta',
+                          'Simular / pagar tarjeta',
                           style: TextStyle(
                             fontSize: 20,
                             fontWeight: FontWeight.w800,
@@ -3066,7 +3841,7 @@ class _MainScreenState extends State<MainScreen> {
                         ),
                         const SizedBox(height: 6),
                         const Text(
-                          'El simulador no guarda nada hasta que confirmes el abono.',
+                          'El simulador no guarda nada hasta que confirmes el pago o ajuste.',
                           style: TextStyle(fontSize: 12, color: Colors.grey),
                         ),
                         const SizedBox(height: 16),
@@ -3086,7 +3861,6 @@ class _MainScreenState extends State<MainScreen> {
                               .toList(),
                           onChanged: (value) => setM(() {
                             selectedAccountId = value!;
-                            amountCtrl.clear();
                             final account = creditCards.firstWhere(
                               (item) => item['id'] == value,
                             );
@@ -3096,6 +3870,7 @@ class _MainScreenState extends State<MainScreen> {
                               account,
                               DateTime.now(),
                             );
+                            syncForCardOrCurrencyChange();
                           }),
                         ),
                         if (multiCurrency) ...[
@@ -3135,20 +3910,28 @@ class _MainScreenState extends State<MainScreen> {
                             onChanged: (value) => setM(() {
                               selectedPaymentCurrency =
                                   value ?? accountCurrency;
-                              amountCtrl.clear();
+                              syncForCardOrCurrencyChange();
                             }),
                           ),
                           const SizedBox(height: 4),
                           Text(
                             selectedPaymentCurrency == accountCurrency
                                 ? 'El abono se registrará en la moneda base de la tarjeta.'
-                                : 'El equivalente en $accountCurrency se calculará con el cambio del día del abono.',
+                                : 'El equivalente en $accountCurrency se calculará con el cambio del día o el que indiques.',
                             style: const TextStyle(
                               fontSize: 12,
                               color: Colors.grey,
                             ),
                           ),
                         ],
+                        const SizedBox(height: 12),
+                        _buildCardPaymentSourceSelector(
+                          sourceAccounts: sourceAccounts,
+                          selectedSourceAccountId: selectedSourceAccountId,
+                          cardName: selectedAccount['name'] as String,
+                          onChanged: (value) =>
+                              setM(() => selectedSourceAccountId = value),
+                        ),
                         const SizedBox(height: 14),
                         SegmentedButton<String>(
                           segments: const [
@@ -3173,13 +3956,22 @@ class _MainScreenState extends State<MainScreen> {
                           onSelectionChanged: (selection) => setM(() {
                             paymentMode = selection.first;
                             if (paymentMode == 'TOTAL') {
-                              amountCtrl.text = debt.toStringAsFixed(2);
-                            }
-                            if (paymentMode == 'MONTHLY') {
+                              targetDebtCtrl.text = debt.toStringAsFixed(2);
                               amountCtrl.clear();
-                            }
-                            if (paymentMode == 'MINIMUM') {
-                              amountCtrl.clear();
+                              settledPlanIds = pendingPlans
+                                  .map(
+                                    (plan) =>
+                                        plan['installmentPlanId'] as String,
+                                  )
+                                  .toSet();
+                            } else {
+                              if (!adjustDebtEnabled) {
+                                targetDebtCtrl.text = debt.toStringAsFixed(2);
+                              }
+                              if (paymentMode == 'MONTHLY' ||
+                                  paymentMode == 'MINIMUM') {
+                                amountCtrl.clear();
+                              }
                             }
                           }),
                         ),
@@ -3206,16 +3998,38 @@ class _MainScreenState extends State<MainScreen> {
                             },
                           ),
                         ),
-                        if (paymentMode == 'ADVANCE') ...[
+                        if (paymentMode != 'TOTAL')
+                          SwitchListTile.adaptive(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text(
+                              'Modificar deuda total real',
+                              style: TextStyle(fontSize: 14),
+                            ),
+                            subtitle: const Text(
+                              'Úsalo si tu banco muestra otra deuda por intereses o comisiones.',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                            value: adjustDebtEnabled,
+                            onChanged: (value) => setM(() {
+                              adjustDebtEnabled = value;
+                              if (value) {
+                                targetDebtCtrl.text = debt.toStringAsFixed(2);
+                              }
+                            }),
+                          ),
+                        if (paymentMode == 'TOTAL' || adjustDebtEnabled) ...[
                           TextField(
-                            controller: amountCtrl,
-                            autofocus: true,
+                            controller: targetDebtCtrl,
                             keyboardType: const TextInputType.numberWithOptions(
                               decimal: true,
                             ),
                             onChanged: (_) => setM(() {}),
                             decoration: InputDecoration(
-                              labelText: 'Monto del adelanto',
+                              labelText:
+                                  'Deuda total real ($selectedPaymentCurrency)',
+                              helperText:
+                                  'Deuda calculada en la app: ${_format(debt, selectedPaymentCurrency)}. Modifícala si hay intereses o diferencias.',
+                              prefixIcon: const Icon(Icons.tune_outlined),
                               prefixText: selectedPaymentCurrency == 'USD'
                                   ? 'US\$ '
                                   : selectedPaymentCurrency == 'PEN'
@@ -3225,8 +4039,161 @@ class _MainScreenState extends State<MainScreen> {
                           ),
                           const SizedBox(height: 8),
                         ],
+                        if (paymentMode == 'ADVANCE') ...[
+                          TextField(
+                            controller: amountCtrl,
+                            autofocus: true,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            onChanged: (_) => setM(() {}),
+                            decoration: InputDecoration(
+                              labelText:
+                                  'Monto del adelanto (0 = solo ajustar)',
+                              prefixText: selectedPaymentCurrency == 'USD'
+                                  ? 'US\$ '
+                                  : selectedPaymentCurrency == 'PEN'
+                                  ? 'S/ '
+                                  : '$selectedPaymentCurrency ',
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                        if (needsExchangeRate) ...[
+                          TextField(
+                            controller: manualRateCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: const InputDecoration(
+                              labelText: 'Tipo de cambio USD/PEN (opcional)',
+                              hintText: 'Vacío = usar cambio del día',
+                              prefixIcon: Icon(Icons.currency_exchange),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                        if (paymentMode == 'TOTAL') ...[
+                          const SizedBox(height: 6),
+                          const Text(
+                            'Detalle de deudas del pago total',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13,
+                            ),
+                          ),
+                          const Text(
+                            'Selecciona los planes que quedarán marcados como liquidados. El abono total también cubre los demás consumos de la tarjeta.',
+                            style: TextStyle(fontSize: 11, color: Colors.grey),
+                          ),
+                          if (otherCardDebt > 0.005)
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              dense: true,
+                              leading: const Icon(Icons.credit_card_outlined),
+                              title: const Text('Otros consumos y cargos'),
+                              subtitle: const Text(
+                                'No pertenecen a los planes de cuotas',
+                              ),
+                              trailing: Text(
+                                _format(otherCardDebt, selectedPaymentCurrency),
+                              ),
+                            ),
+                          if (pendingPlans.isEmpty)
+                            const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 8),
+                              child: Text(
+                                'No hay planes de cuotas pendientes en esta moneda.',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.grey,
+                                ),
+                              ),
+                            ),
+                          ...pendingPlans.map((plan) {
+                            final planId = plan['installmentPlanId'] as String;
+                            final total = (plan['installmentTotal'] as num)
+                                .toInt();
+                            final pending =
+                                CardDebtSettlementService.pendingInstallmentsCount(
+                                  plan,
+                                  allTransactions.cast<Map<String, dynamic>>(),
+                                );
+                            final planTitle =
+                                plan['description']?.toString().isNotEmpty ==
+                                    true
+                                ? plan['description'].toString()
+                                : 'Compra en cuotas';
+                            return CheckboxListTile(
+                              contentPadding: EdgeInsets.zero,
+                              dense: true,
+                              value: settledPlanIds.contains(planId),
+                              title: Text(planTitle),
+                              subtitle: Text(
+                                '${_format(planBalances[planId] ?? 0, selectedPaymentCurrency)} • $pending de $total cuotas pendientes',
+                              ),
+                              onChanged: (checked) => setM(() {
+                                if (checked == true) {
+                                  settledPlanIds.add(planId);
+                                } else {
+                                  settledPlanIds.remove(planId);
+                                }
+                              }),
+                            );
+                          }),
+                        ],
+                        if (paymentMode == 'MONTHLY') ...[
+                          const SizedBox(height: 6),
+                          const Text(
+                            'Detalle de deudas del pago del mes',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13,
+                            ),
+                          ),
+                          const Text(
+                            'Incluye las cuotas pendientes y los consumos del periodo seleccionado.',
+                            style: TextStyle(fontSize: 11, color: Colors.grey),
+                          ),
+                          if (monthlyPaymentDetails.isEmpty)
+                            const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 8),
+                              child: Text(
+                                'No hay cuotas ni consumos en este periodo.',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.grey,
+                                ),
+                              ),
+                            )
+                          else
+                            ...monthlyPaymentDetails.map(
+                              (detail) => ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                dense: true,
+                                title: Text(detail['title'] as String),
+                                subtitle: Text(detail['subtitle'] as String),
+                                trailing: Text(
+                                  _format(
+                                    (detail['amount'] as num).toDouble(),
+                                    detail['currency'] as String,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                        if (exceedsTargetDebt) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            'El pago supera la deuda total (${_format(simulation.targetDebt, selectedPaymentCurrency)}). Activa o edita "Deuda total real" si incluye intereses.',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppColors.pastelCoral,
+                            ),
+                          ),
+                        ],
                         Card(
-                          color: AppColors.pastelHoney.withOpacity(0.12),
+                          color: AppColors.pastelHoney.withValues(alpha: 0.12),
                           child: Padding(
                             padding: const EdgeInsets.all(14),
                             child: Column(
@@ -3244,23 +4211,38 @@ class _MainScreenState extends State<MainScreen> {
                                   const SizedBox(height: 6),
                                 ],
                                 for (final entry in debtBalances.entries)
-                                  if (entry.value > 0)
+                                  if (entry.value > 0.005)
                                     _paymentSimulationRow(
                                       'Deuda en ${entry.key}',
                                       entry.value,
                                       currency: entry.key,
                                     ),
+                                if (simulation.hasAdjustment) ...[
+                                  _paymentSimulationRow(
+                                    simulation.isInterestOrCharge
+                                        ? 'Ajuste (+ intereses / cargo)'
+                                        : 'Ajuste (- descuento / diferencia)',
+                                    simulation.adjustmentAmount,
+                                    currency: selectedPaymentCurrency,
+                                    showSigned: true,
+                                  ),
+                                  _paymentSimulationRow(
+                                    'Deuda total ajustada ($selectedPaymentCurrency)',
+                                    simulation.targetDebt,
+                                    currency: selectedPaymentCurrency,
+                                  ),
+                                ],
                                 _paymentSimulationRow(
                                   paymentMode == 'MONTHLY'
                                       ? 'Pago del mes estimado ($selectedPaymentCurrency)'
                                       : 'Abono a registrar ($selectedPaymentCurrency)',
-                                  suggested,
+                                  simulation.paymentAmount,
                                   currency: selectedPaymentCurrency,
                                 ),
                                 const Divider(),
                                 _paymentSimulationRow(
                                   'Deuda $selectedPaymentCurrency después del pago',
-                                  after,
+                                  simulation.debtAfterPayment,
                                   currency: selectedPaymentCurrency,
                                   emphasize: true,
                                 ),
@@ -3282,97 +4264,36 @@ class _MainScreenState extends State<MainScreen> {
                           child: FilledButton.icon(
                             onPressed: isValid
                                 ? () async {
-                                    final profile = localHouseholdProfile!;
-                                    final memberId =
-                                        profile['activeMemberId'] as String? ??
-                                        profile['ownerId'] as String;
-                                    final member =
-                                        (profile['members']
-                                                as List<Map<String, dynamic>>)
-                                            .firstWhere(
-                                              (m) => m['id'] == memberId,
-                                            );
-                                    final account = creditCards.firstWhere(
-                                      (a) => a['id'] == selectedAccountId,
+                                    final desc = simulation.paymentAmount == 0
+                                        ? 'Ajuste de deuda de tarjeta'
+                                        : paymentMode == 'MONTHLY'
+                                        ? 'Pago del mes de tarjeta'
+                                        : paymentMode == 'TOTAL'
+                                        ? 'Pago total de tarjeta'
+                                        : paymentMode == 'MINIMUM'
+                                        ? 'Pago mínimo de tarjeta'
+                                        : 'Adelanto de tarjeta';
+                                    final ok = await _executeCardDebtPayment(
+                                      modalContext: ctx,
+                                      cardAccount: selectedAccount,
+                                      sourceAccountId: selectedSourceAccountId,
+                                      paymentCurrency: selectedPaymentCurrency,
+                                      paymentAmount: simulation.paymentAmount,
+                                      debtAdjustmentAmount:
+                                          simulation.adjustmentAmount,
+                                      description: desc,
+                                      manualRateText: manualRateCtrl.text,
+                                      settledPlanIds: paymentMode == 'TOTAL'
+                                          ? settledPlanIds.toList()
+                                          : const [],
                                     );
-                                    final paymentDate = DateTime.now();
-                                    var accountAmount = suggested;
-                                    double? exchangeRate;
-                                    var exchangeRateSource = 'SAME_CURRENCY';
-                                    ExchangeRateQuote? exchangeRateQuote;
-                                    if (selectedPaymentCurrency !=
-                                        accountCurrency) {
-                                      try {
-                                        exchangeRateQuote =
-                                            await ExchangeRateService.getUsdToPenQuote(
-                                              date: paymentDate,
-                                            );
-                                        accountAmount =
-                                            ExchangeRateService.convert(
-                                              amount: suggested,
-                                              from: selectedPaymentCurrency,
-                                              to: accountCurrency,
-                                              usdToPen:
-                                                  exchangeRateQuote.usdToPen,
-                                            );
-                                        exchangeRate =
-                                            accountAmount / suggested;
-                                        exchangeRateSource = 'DAILY';
-                                      } catch (error) {
-                                        if (!ctx.mounted) return;
-                                        ScaffoldMessenger.of(ctx).showSnackBar(
-                                          SnackBar(
-                                            content: Text(
-                                              'No se pudo obtener el cambio del día: $error',
-                                            ),
-                                          ),
-                                        );
-                                        return;
-                                      }
-                                    }
-                                    if (!ctx.mounted) return;
-                                    await LocalDbService.insertLocalTransaction(
-                                      accountId: selectedAccountId,
-                                      categoryId: null,
-                                      accountName: account['name'] as String,
-                                      categoryName: 'Abono de tarjeta',
-                                      amount: suggested,
-                                      type: 'INCOME',
-                                      date: paymentDate.toIso8601String().split(
-                                        'T',
-                                      )[0],
-                                      description: paymentMode == 'MONTHLY'
-                                          ? 'Pago del mes de tarjeta'
-                                          : paymentMode == 'TOTAL'
-                                          ? 'Pago total de tarjeta'
-                                          : paymentMode == 'MINIMUM'
-                                          ? 'Pago mínimo de tarjeta'
-                                          : 'Adelanto de tarjeta',
-                                      isHouseholdExpense: false,
-                                      householdId: profile['id'] as String,
-                                      memberId: memberId,
-                                      paidBy: member['name'] as String,
-                                      currency: selectedPaymentCurrency,
-                                      accountAmount: accountAmount,
-                                      exchangeRate: exchangeRate,
-                                      exchangeRateSource: exchangeRateSource,
-                                      exchangeRateProvider:
-                                          exchangeRateQuote?.provider,
-                                      exchangeRateDate: exchangeRateQuote?.date
-                                          .toIso8601String()
-                                          .split('T')
-                                          .first,
-                                    );
+                                    if (!ok) return;
                                     if (ctx.mounted) Navigator.pop(ctx);
                                     await loadLocalData();
                                   }
                                 : null,
                             icon: const Icon(Icons.payments_outlined),
-                            label: Text(
-                              isValid
-                                  ? 'Registrar abono de ${_format(suggested, selectedPaymentCurrency)}'
-                                  : 'Indica un monto válido',
-                            ),
+                            label: Text(actionLabel),
                           ),
                         ),
                       ],
@@ -3392,23 +4313,35 @@ class _MainScreenState extends State<MainScreen> {
     double amount, {
     String currency = 'PEN',
     bool emphasize = false,
+    bool showSigned = false,
   }) {
+    final prefix = showSigned && amount > 0 ? '+' : '';
+    final formatted = showSigned && amount < 0
+        ? '-${_format(amount.abs(), currency)}'
+        : '$prefix${_format(amount, currency)}';
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontWeight: emphasize ? FontWeight.bold : FontWeight.normal,
+          Flexible(
+            child: Text(
+              label,
+              style: TextStyle(
+                fontWeight: emphasize ? FontWeight.bold : FontWeight.normal,
+              ),
             ),
           ),
+          const SizedBox(width: 8),
           Text(
-            _format(amount, currency),
+            formatted,
             style: TextStyle(
               fontWeight: FontWeight.bold,
-              color: emphasize ? AppColors.pastelMint : null,
+              color: emphasize
+                  ? AppColors.pastelMint
+                  : showSigned
+                  ? (amount > 0 ? AppColors.pastelCoral : AppColors.pastelMint)
+                  : null,
             ),
           ),
         ],
@@ -3445,21 +4378,11 @@ class _MainScreenState extends State<MainScreen> {
           )
         else
           ..._creditInstallmentPlans().map((plan) {
-            final planId = plan['installmentPlanId'] as String;
             final total = (plan['installmentTotal'] as num).toInt();
-            final paid =
-                (plan['installmentPaid'] as num? ?? 0).toInt() +
-                allTransactions
-                    .where(
-                      (tx) =>
-                          tx['installmentPlanId'] == planId &&
-                          tx['type'] == 'INCOME' &&
-                          !(tx['description']?.toString().startsWith(
-                                'Abono histórico',
-                              ) ??
-                              false),
-                    )
-                    .length;
+            final paid = CardDebtSettlementService.paidInstallmentsCount(
+              plan,
+              allTransactions.cast<Map<String, dynamic>>(),
+            );
             final planAccount = accounts
                 .cast<Map<String, dynamic>?>()
                 .firstWhere(
@@ -3469,53 +4392,79 @@ class _MainScreenState extends State<MainScreen> {
             final accountCurrency =
                 planAccount?['currency'] as String? ?? 'PEN';
             final installmentCurrency =
-                plan['installmentCurrency'] as String? ?? accountCurrency;
-            final amount =
-                ((plan['installmentOriginalAmount'] as num?) ??
-                        (plan['installmentAmount'] as num))
-                    .toDouble();
+                CardDebtSettlementService.installmentCurrency(
+                  plan,
+                  accountCurrency,
+                );
+            final amount = CardDebtSettlementService.unitInstallmentAmount(
+              plan,
+            );
             final purchaseEquivalent = (plan['installmentAmount'] as num)
                 .toDouble();
             final convertedAmountLabel = installmentCurrency == accountCurrency
                 ? ''
                 : ' (≈ ${_format(purchaseEquivalent, accountCurrency)} al cambio de compra)';
-            final pending = total - paid;
+            final pending = (total - paid).clamp(0, total).toInt();
             return Card(
               margin: const EdgeInsets.only(bottom: 10),
-              child: ListTile(
-                leading: const CircleAvatar(
-                  backgroundColor: Color(0x22F6BD60),
-                  child: Icon(Icons.credit_card, color: AppColors.pastelHoney),
-                ),
-                title: Text(
-                  plan['description']?.toString().isNotEmpty == true
-                      ? plan['description'].toString()
-                      : 'Compra en cuotas',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                subtitle: Text(
-                  '${plan['account']} • $paid de $total pagadas • ${_format(amount, installmentCurrency)} por cuota$convertedAmountLabel\nPendientes: $pending',
-                ),
-                isThreeLine: true,
-                trailing: Wrap(
-                  spacing: 0,
-                  children: [
-                    IconButton(
+              child: Column(
+                children: [
+                  ListTile(
+                    leading: const CircleAvatar(
+                      backgroundColor: Color(0x22F6BD60),
+                      child: Icon(
+                        Icons.credit_card,
+                        color: AppColors.pastelHoney,
+                      ),
+                    ),
+                    title: Text(
+                      plan['description']?.toString().isNotEmpty == true
+                          ? plan['description'].toString()
+                          : 'Compra en cuotas',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    subtitle: Text(
+                      '${plan['account']} • $paid de $total pagadas • ${_format(amount, installmentCurrency)} por cuota$convertedAmountLabel\nPendientes: $pending',
+                    ),
+                    isThreeLine: true,
+                    onTap: () => _showTransactionDetail(plan),
+                    trailing: IconButton(
                       tooltip: 'Editar cuota',
                       icon: const Icon(Icons.edit_outlined, size: 20),
                       onPressed: () => _editInstallmentPlan(plan),
                     ),
-                    if (pending > 0)
-                      IconButton(
-                        tooltip: 'Registrar abono',
-                        icon: const Icon(
-                          Icons.payments_outlined,
-                          color: AppColors.pastelMint,
-                        ),
-                        onPressed: () => _registerInstallmentPayment(plan),
+                  ),
+                  if (pending > 0)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () =>
+                                  _registerInstallmentPayment(plan),
+                              icon: const Icon(
+                                Icons.payments_outlined,
+                                size: 18,
+                              ),
+                              label: const Text('Abonar 1 cuota'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: FilledButton.tonalIcon(
+                              onPressed: () => _liquidateInstallmentPlan(plan),
+                              icon: const Icon(
+                                Icons.done_all_outlined,
+                                size: 18,
+                              ),
+                              label: const Text('Liquidar cuotas'),
+                            ),
+                          ),
+                        ],
                       ),
-                  ],
-                ),
+                    ),
+                ],
               ),
             );
           }),
@@ -3841,12 +4790,13 @@ class _MainScreenState extends State<MainScreen> {
             ),
           )
         else
-          ...personalDebts.map((debt) {
-            final total = (debt['amount'] as num).toDouble();
-            final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
-            final remaining = (total - paid).clamp(0, total).toDouble();
+          ...PersonalDebtService.groupPersonalDebts(personalDebts).map((debt) {
+            final remaining = debt['remaining'] as double;
+            final entries =
+                (debt['entries'] as List<Map<String, dynamic>>).length;
             final self = debt['direction'] == 'TO_SELF';
             final receivable = debt['direction'] == 'FROM_THIRD_PARTY';
+            final currency = debt['currency'] as String? ?? 'PEN';
             return Card(
               child: ListTile(
                 leading: CircleAvatar(
@@ -3869,7 +4819,7 @@ class _MainScreenState extends State<MainScreen> {
                       ? 'Te debe'
                       : self
                       ? 'Reponer a'
-                      : 'Acreedor'}: ${self ? (debt['accountId'] == null ? 'Mi cuenta' : 'Cuenta vinculada') : (debt['creditorName'] ?? 'Tercero')}\n${debt['status'] == 'PAID' ? (receivable ? 'Cobrado' : 'Pagada') : 'Pendiente: ${_format(remaining, debt['currency'] as String? ?? 'PEN')}'}',
+                      : 'Acreedor'} • $entries ${entries == 1 ? 'concepto' : 'conceptos'}\n${debt['status'] == 'PAID' ? (receivable ? 'Cobrado' : 'Pagada') : 'Pendiente: ${_format(remaining, currency)}'}',
                 ),
                 isThreeLine: true,
                 trailing: debt['status'] == 'PAID'
@@ -3877,17 +4827,248 @@ class _MainScreenState extends State<MainScreen> {
                         Icons.check_circle,
                         color: AppColors.pastelMint,
                       )
-                    : IconButton(
-                        tooltip: receivable
-                            ? 'Registrar cobro'
-                            : 'Registrar abono',
-                        icon: const Icon(Icons.payments_outlined),
-                        onPressed: () => _showDebtPaymentDialog(debt),
-                      ),
+                    : const Icon(Icons.chevron_right),
+                onTap: () => _showPersonalDebtDetails(debt),
               ),
             );
           }),
       ],
+    );
+  }
+
+  Future<void> _showPersonalDebtDetails(
+    Map<String, dynamic> groupedDebt,
+  ) async {
+    final entries = (groupedDebt['entries'] as List<Map<String, dynamic>>)
+        .cast<Map<String, dynamic>>();
+    final currency = groupedDebt['currency'] as String? ?? 'PEN';
+    final amount = groupedDebt['amount'] as double;
+    final remaining = groupedDebt['remaining'] as double;
+    final title = groupedDebt['title'] as String;
+    final receivable = groupedDebt['direction'] == 'FROM_THIRD_PARTY';
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.of(ctx).viewInsets.bottom + 20,
+        ),
+        child: SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: Theme.of(
+                  ctx,
+                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Total: ${_format(amount, currency)}  •  Pendiente: ${_format(remaining, currency)}',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 12),
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.55,
+                ),
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: entries.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (_, index) {
+                    final debt = entries[index];
+                    final total = (debt['amount'] as num).toDouble();
+                    final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+                    final entryRemaining = (total - paid)
+                        .clamp(0, total)
+                        .toDouble();
+                    final paidInFull = entryRemaining <= 0.005;
+                    final entryTitle =
+                        (debt['title'] as String?)?.trim().isNotEmpty == true
+                        ? debt['title'] as String
+                        : 'Deuda';
+
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(entryTitle),
+                      subtitle: Text(
+                        'Total: ${_format(total, currency)}\n'
+                        '${paidInFull ? (receivable ? 'Cobrado' : 'Pagada') : 'Pendiente: ${_format(entryRemaining, currency)}'}',
+                      ),
+                      trailing: paidInFull
+                          ? const Icon(
+                              Icons.check_circle,
+                              color: AppColors.pastelMint,
+                            )
+                          : const Icon(Icons.chevron_right),
+                      onTap: () async {
+                        Navigator.pop(ctx);
+                        await _showPersonalDebtDetail(debt);
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showPersonalDebtDetail(Map<String, dynamic> debt) async {
+    final currency = debt['currency'] as String? ?? 'PEN';
+    final total = (debt['amount'] as num).toDouble();
+    final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+    final remaining = (total - paid).clamp(0, total).toDouble();
+    final direction = debt['direction'] as String?;
+    final receivable = direction == 'FROM_THIRD_PARTY';
+    final self = direction == 'TO_SELF';
+    final title = (debt['title'] as String?)?.trim().isNotEmpty == true
+        ? debt['title'] as String
+        : 'Deuda';
+    final person = self
+        ? 'Mi cuenta'
+        : (debt['creditorName'] as String?)?.trim().isNotEmpty == true
+        ? debt['creditorName'] as String
+        : 'Tercero';
+    final note = (debt['note'] as String?)?.trim();
+    final dueDateValue = debt['dueDate'] as String?;
+    String? dueDateLabel;
+    if (dueDateValue != null && dueDateValue.isNotEmpty) {
+      final parsed = DateTime.tryParse(dueDateValue);
+      if (parsed != null) {
+        dueDateLabel = DateFormat('dd/MM/yyyy').format(parsed);
+      }
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.of(ctx).viewInsets.bottom + 20,
+        ),
+        child: SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: Theme.of(
+                  ctx,
+                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 12),
+              _buildDebtDetailRow(
+                'Persona',
+                person,
+                icon: self
+                    ? Icons.account_balance_wallet_outlined
+                    : Icons.person_outline,
+              ),
+              _buildDebtDetailRow(
+                'Tipo',
+                receivable
+                    ? 'Me deben'
+                    : self
+                    ? 'Reponer a mi cuenta'
+                    : 'Yo debo',
+                icon: Icons.swap_horiz,
+              ),
+              _buildDebtDetailRow(
+                'Total',
+                _format(total, currency),
+                icon: Icons.attach_money,
+              ),
+              _buildDebtDetailRow(
+                'Pagado',
+                _format(paid, currency),
+                icon: Icons.check_circle_outline,
+              ),
+              _buildDebtDetailRow(
+                remaining <= 0.005
+                    ? (receivable ? 'Estado' : 'Estado')
+                    : 'Pendiente',
+                remaining <= 0.005
+                    ? (receivable ? 'Cobrado' : 'Pagada')
+                    : _format(remaining, currency),
+                icon: remaining <= 0.005
+                    ? Icons.check_circle
+                    : Icons.hourglass_bottom,
+              ),
+              if (dueDateLabel != null)
+                _buildDebtDetailRow(
+                  'Vencimiento',
+                  dueDateLabel,
+                  icon: Icons.calendar_today_outlined,
+                ),
+              if (note != null && note.isNotEmpty)
+                _buildDebtDetailRow('Nota', note, icon: Icons.notes_outlined),
+              if (remaining > 0.005) ...[
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await _showDebtPaymentDialog(debt);
+                    },
+                    icon: const Icon(Icons.payments_outlined),
+                    label: Text(
+                      receivable ? 'Registrar cobro' : 'Registrar abono',
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDebtDetailRow(
+    String label,
+    String value, {
+    required IconData icon,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 20, color: Colors.grey),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: const TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  value,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -3899,6 +5080,7 @@ class _MainScreenState extends State<MainScreen> {
     final noteCtrl = TextEditingController();
     var direction = 'TO_THIRD_PARTY';
     int? accountId;
+    if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -7235,6 +8417,38 @@ class _MainScreenState extends State<MainScreen> {
                                     savedRateSource = 'MANUAL';
                                   }
                                 }
+                                if (isExpense && !isCreditCard()) {
+                                  var projectedBalance =
+                                      (account['balance'] as num? ?? 0)
+                                          .toDouble();
+                                  if (isEditing) {
+                                    final oldAccountId =
+                                        prefilledData!['accountId'] as int?;
+                                    final oldAmount =
+                                        (prefilledData['accountAmount']
+                                                    as num? ??
+                                                prefilledData['amount'] as num?)
+                                            ?.toDouble() ??
+                                        0;
+                                    if (oldAccountId == selectedAcc) {
+                                      projectedBalance +=
+                                          prefilledData['type'] == 'INCOME'
+                                          ? -oldAmount
+                                          : oldAmount;
+                                    }
+                                  }
+                                  if (projectedBalance - accountAmount <
+                                      -0.005) {
+                                    ScaffoldMessenger.of(ctx).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          'Saldo insuficiente. La cuenta tiene ${_format(projectedBalance, accountCurrency)} y el gasto requiere ${_format(accountAmount, accountCurrency)}.',
+                                        ),
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                }
                                 final accountInstallmentAmount =
                                     installmentAmount * (accountAmount / a);
                                 if (householdShares != null) {
@@ -7298,6 +8512,32 @@ class _MainScreenState extends State<MainScreen> {
                                     isInstallmentPurchase && !isEditing
                                     ? 'cc-${DateTime.now().microsecondsSinceEpoch}'
                                     : null;
+                                final installmentTea =
+                                    (account['installmentTea'] as num? ?? 0)
+                                        .toDouble();
+                                final historicalInterestAmounts = <double>[];
+                                var principalAfterHistoricalPayments = a;
+                                if (isInstallmentPurchase) {
+                                  for (var i = 0; i < paidInstallments; i++) {
+                                    final interest =
+                                        CardInstallmentCalculator.installmentInterest(
+                                          principal:
+                                              principalAfterHistoricalPayments,
+                                          annualTeaPercent: installmentTea,
+                                        );
+                                    historicalInterestAmounts.add(interest);
+                                    principalAfterHistoricalPayments =
+                                        (principalAfterHistoricalPayments +
+                                                interest -
+                                                installmentAmount)
+                                            .clamp(0, double.infinity)
+                                            .toDouble();
+                                    principalAfterHistoricalPayments =
+                                        (principalAfterHistoricalPayments * 100)
+                                            .roundToDouble() /
+                                        100;
+                                  }
+                                }
                                 final purchaseDate = selectedDate
                                     .toIso8601String()
                                     .split('T')[0];
@@ -7324,6 +8564,31 @@ class _MainScreenState extends State<MainScreen> {
                                       destinationAccount['currency']
                                           as String? ??
                                       'PEN';
+                                  final sourceBalance =
+                                      (account['balance'] as num? ?? 0)
+                                          .toDouble();
+                                  final sourceType =
+                                      (account['type'] as String? ?? '')
+                                          .toLowerCase();
+                                  final sourceName =
+                                      (account['name'] as String? ?? '')
+                                          .toLowerCase();
+                                  final isSourceCredit =
+                                      sourceType.contains('crédito') ||
+                                      sourceType.contains('credito') ||
+                                      sourceType.contains('credit') ||
+                                      sourceName.contains('tarjeta');
+                                  if (!isSourceCredit &&
+                                      sourceBalance - accountAmount < -0.005) {
+                                    ScaffoldMessenger.of(ctx).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          'Saldo insuficiente para realizar esta transferencia.',
+                                        ),
+                                      ),
+                                    );
+                                    return;
+                                  }
                                   final sourceSupportsCurrency =
                                       ExchangeRateService.accountSupportsCurrency(
                                         accountCurrency: accountCurrency,
@@ -7592,6 +8857,13 @@ class _MainScreenState extends State<MainScreen> {
                                           isInstallmentPurchase
                                           ? purchaseDate
                                           : null,
+                                      installmentTea: isInstallmentPurchase
+                                          ? installmentTea
+                                          : null,
+                                      installmentPrincipalRemaining:
+                                          isInstallmentPurchase
+                                          ? principalAfterHistoricalPayments
+                                          : null,
                                       transactionMethod: selectedMethod,
                                     );
                                 for (final file in pendingAttachments) {
@@ -7606,6 +8878,36 @@ class _MainScreenState extends State<MainScreen> {
                                 if (isInstallmentPurchase &&
                                     paidInstallments > 0) {
                                   for (var i = 1; i <= paidInstallments; i++) {
+                                    final historicalInterest =
+                                        historicalInterestAmounts[i - 1];
+                                    if (historicalInterest > 0.005) {
+                                      await LocalDbService.insertLocalTransaction(
+                                        accountId: selectedAcc,
+                                        categoryId: null,
+                                        accountName: account['name'] as String,
+                                        categoryName:
+                                            'Intereses de compra en cuotas',
+                                        amount: historicalInterest,
+                                        type: 'EXPENSE',
+                                        date: purchaseDate,
+                                        description:
+                                            'Interés histórico cuota $i/$totalInstallments • ${descCtrl.text}',
+                                        isHouseholdExpense: false,
+                                        householdId: profile['id'] as String,
+                                        memberId: selectedMemberId,
+                                        paidBy: member['name'] as String,
+                                        currency: selectedCurrency,
+                                        accountAmount:
+                                            historicalInterest *
+                                            (accountInstallmentAmount /
+                                                installmentAmount),
+                                        exchangeRate: transactionExchangeRate,
+                                        exchangeRateSource: savedRateSource,
+                                        exchangeRateProvider: savedRateProvider,
+                                        exchangeRateDate: savedRateDate,
+                                        installmentPlanId: planId,
+                                      );
+                                    }
                                     await LocalDbService.insertLocalTransaction(
                                       accountId: selectedAcc,
                                       categoryId: null,

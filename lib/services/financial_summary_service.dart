@@ -27,7 +27,7 @@ class FinancialSummaryService {
     }
     return debts.map(
       (currency, balance) =>
-          MapEntry(currency, balance.clamp(0, double.infinity)),
+          MapEntry(currency, balance < 0.005 ? 0 : balance),
     );
   }
 
@@ -67,9 +67,9 @@ class FinancialSummaryService {
                 ((transaction['accountAmount'] as num?) ??
                     (transaction['amount'] as num)),
           );
+      final remaining = charges - credits;
       debts[currency] =
-          (debts[currency] ?? 0) +
-          (charges - credits).clamp(0, double.infinity);
+          (debts[currency] ?? 0) + (remaining < 0.005 ? 0 : remaining);
     }
     return debts;
   }

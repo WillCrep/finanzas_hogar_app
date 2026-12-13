@@ -5,11 +5,23 @@ import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'automatic_payment_schedule.dart';
+import 'card_debt_settlement_service.dart';
 import 'exchange_rate_service.dart';
 import 'household_debt_service.dart';
 
 class LocalDbService {
   static Database? _db;
+  static bool _isCreditAccount(Map<String, dynamic> account) {
+    final type = (account['type'] as String? ?? '').toLowerCase();
+    final name = (account['name'] as String? ?? '').toLowerCase();
+    return type.contains('crédito') ||
+        type.contains('credito') ||
+        type.contains('credit') ||
+        name.contains('tarjeta') ||
+        name.contains('crédito') ||
+        name.contains('credito');
+  }
+
   static const _defaultCategories = [
     ('Sueldo', 'INCOME'),
     ('Ventas', 'INCOME'),
@@ -97,7 +109,7 @@ class LocalDbService {
 
     return await openDatabase(
       path,
-      version: 27,
+      version: 28,
       onCreate: (db, version) async {
         // 1. Cuentas
         await db.execute('''
@@ -174,6 +186,8 @@ class LocalDbService {
             installmentOriginalAmount REAL,
             installmentCurrency TEXT,
             installmentStartDate TEXT,
+            installmentTea REAL,
+            installmentPrincipalRemaining REAL,
             transactionMethod TEXT,
             transferId TEXT,
             transferAccountId INTEGER,
@@ -468,6 +482,14 @@ class LocalDbService {
           await db.execute(
             'ALTER TABLE transactions ADD COLUMN isHouseholdShared INTEGER NOT NULL DEFAULT 0',
           );
+        }
+        if (oldVersion < 28) {
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentTea REAL',
+          );
+          await db.execute(
+            'ALTER TABLE transactions ADD COLUMN installmentPrincipalRemaining REAL',
+          );
           await db.execute(
             'UPDATE transactions SET isHouseholdShared = 1 WHERE isHousehold = 1',
           );
@@ -704,6 +726,8 @@ class LocalDbService {
     double? installmentOriginalAmount,
     String? installmentCurrency,
     String? installmentStartDate,
+    double? installmentTea,
+    double? installmentPrincipalRemaining,
     String? transactionMethod,
     String? transferId,
     int? transferAccountId,
@@ -732,6 +756,24 @@ class LocalDbService {
       throw ArgumentError('Los datos del reembolso no son válidos.');
     }
     return client.transaction((txn) async {
+      if (type == 'EXPENSE') {
+        final accounts = await txn.query(
+          'accounts',
+          where: 'id = ?',
+          whereArgs: [accountId],
+          limit: 1,
+        );
+        if (accounts.isEmpty) {
+          throw StateError('No existe la cuenta local $accountId.');
+        }
+        final account = accounts.first;
+        final balance = (account['balance'] as num? ?? 0).toDouble();
+        if (!_isCreditAccount(account) && balance - balanceAmount < -0.005) {
+          throw ArgumentError(
+            'Saldo insuficiente. La cuenta tiene ${balance.toStringAsFixed(2)} y el gasto requiere ${balanceAmount.toStringAsFixed(2)}.',
+          );
+        }
+      }
       final id = await txn.insert('transactions', {
         'accountId': accountId,
         'categoryId': categoryId,
@@ -762,6 +804,8 @@ class LocalDbService {
         'installmentOriginalAmount': installmentOriginalAmount,
         'installmentCurrency': installmentCurrency,
         'installmentStartDate': installmentStartDate,
+        'installmentTea': installmentTea,
+        'installmentPrincipalRemaining': installmentPrincipalRemaining,
         'transactionMethod': transactionMethod,
         'transferId': transferId,
         'transferAccountId': transferAccountId,
@@ -807,7 +851,9 @@ class LocalDbService {
         });
       }
 
-      final modifier = type == 'INCOME' ? balanceAmount : -balanceAmount;
+      final modifier = (type == 'INCOME' || type == 'REIMBURSEMENT')
+          ? balanceAmount
+          : -balanceAmount;
       final updatedAccounts = await txn.rawUpdate(
         'UPDATE accounts SET balance = balance + ? WHERE id = ?',
         [modifier, accountId],
@@ -931,6 +977,15 @@ class LocalDbService {
       );
       if (newAccount.isEmpty)
         throw StateError('No existe la cuenta $accountId.');
+      if (type == 'EXPENSE') {
+        final balance = (newAccount.first['balance'] as num? ?? 0).toDouble();
+        if (!_isCreditAccount(newAccount.first) &&
+            balance - accountAmount < -0.005) {
+          throw ArgumentError(
+            'Saldo insuficiente. La cuenta tiene ${balance.toStringAsFixed(2)} y el gasto requiere ${accountAmount.toStringAsFixed(2)}.',
+          );
+        }
+      }
 
       final updated = await txn.update(
         'transactions',
@@ -1456,6 +1511,13 @@ class LocalDbService {
         throw StateError('No se encontraron ambas cuentas.');
       final from = accounts.firstWhere((a) => a['id'] == fromAccountId);
       final to = accounts.firstWhere((a) => a['id'] == toAccountId);
+      final sourceBalance = (from['balance'] as num? ?? 0).toDouble();
+      if (!_isCreditAccount(from) &&
+          sourceBalance - fromAccountAmount < -0.005) {
+        throw ArgumentError(
+          'Saldo insuficiente. La cuenta tiene ${sourceBalance.toStringAsFixed(2)} y la transferencia requiere ${fromAccountAmount.toStringAsFixed(2)}.',
+        );
+      }
       final fromCurrency = from['currency'] as String? ?? 'PEN';
       final toCurrency = to['currency'] as String? ?? 'PEN';
       final sourceSupportsCurrency =
@@ -1616,6 +1678,8 @@ class LocalDbService {
     required double accountAmount,
     required double originalAmount,
     required String currency,
+    required double annualTeaPercent,
+    required double? principalRemaining,
   }) async {
     final client = await db;
     await client.update(
@@ -1626,11 +1690,325 @@ class LocalDbService {
         'installmentAmount': accountAmount,
         'installmentOriginalAmount': originalAmount,
         'installmentCurrency': currency,
+        'installmentTea': annualTeaPercent,
+        'installmentPrincipalRemaining': principalRemaining,
         'is_synced': 0,
       },
       where: 'installmentPlanId = ? AND type = ?',
       whereArgs: [planId, 'EXPENSE'],
     );
+  }
+
+  /// Records an optional debt adjustment, an optional card payment (from a
+  /// chosen source account or card-only), and settles selected installment
+  /// plans atomically in a single local database transaction.
+  static Future<void> recordCardDebtPayment({
+    required int cardAccountId,
+    int? sourceAccountId,
+    required String paymentCurrency,
+    required double paymentAmount,
+    required double cardPaymentAccountAmount,
+    double? sourcePaymentAccountAmount,
+    double debtAdjustmentAmount = 0,
+    double? cardAdjustmentAccountAmount,
+    String? settlementInstallmentPlanId,
+    double? installmentPrincipalBalanceAfterPayment,
+    required String date,
+    required String description,
+    String? adjustmentDescription,
+    required String householdId,
+    required String memberId,
+    required String paidBy,
+    double? cardExchangeRate,
+    double? sourceExchangeRate,
+    String exchangeRateSource = 'SAME_CURRENCY',
+    String? exchangeRateProvider,
+    String? exchangeRateDate,
+    List<String> settledPlanIds = const [],
+  }) async {
+    if (sourceAccountId != null && sourceAccountId == cardAccountId) {
+      throw ArgumentError(
+        'La cuenta de origen debe ser distinta a la tarjeta.',
+      );
+    }
+    if (!paymentAmount.isFinite ||
+        paymentAmount < 0 ||
+        !cardPaymentAccountAmount.isFinite ||
+        cardPaymentAccountAmount < 0 ||
+        !debtAdjustmentAmount.isFinite ||
+        (installmentPrincipalBalanceAfterPayment != null &&
+            (!installmentPrincipalBalanceAfterPayment.isFinite ||
+                installmentPrincipalBalanceAfterPayment < 0))) {
+      throw ArgumentError('Los montos del pago de tarjeta no son válidos.');
+    }
+    final hasPayment = paymentAmount > 0.005;
+    final hasAdjustment = debtAdjustmentAmount.abs() > 0.005;
+    if (!hasPayment && !hasAdjustment && settledPlanIds.isEmpty) {
+      throw ArgumentError(
+        'Debes indicar un pago, un ajuste de deuda o cuotas a liquidar.',
+      );
+    }
+
+    final client = await db;
+    await client.transaction((txn) async {
+      final cardRows = await txn.query(
+        'accounts',
+        where: 'id = ?',
+        whereArgs: [cardAccountId],
+        limit: 1,
+      );
+      if (cardRows.isEmpty) {
+        throw StateError('No existe la tarjeta seleccionada.');
+      }
+      final card = cardRows.first;
+      final cardCurrency = card['currency'] as String? ?? 'PEN';
+      final cardSupportsCurrency = ExchangeRateService.accountSupportsCurrency(
+        accountCurrency: cardCurrency,
+        transactionCurrency: paymentCurrency,
+        multiCurrency:
+            card['multiCurrency'] == 1 || card['multiCurrency'] == true,
+      );
+      if (!cardSupportsCurrency) {
+        throw StateError(
+          'La tarjeta no admite movimientos en $paymentCurrency.',
+        );
+      }
+
+      if (hasAdjustment) {
+        final isCharge = debtAdjustmentAmount > 0;
+        final absOriginal = double.parse(
+          debtAdjustmentAmount.abs().toStringAsFixed(2),
+        );
+        final absAccount = double.parse(
+          (cardAdjustmentAccountAmount ?? absOriginal).abs().toStringAsFixed(2),
+        );
+        final sameCurrency =
+            cardCurrency.toUpperCase() == paymentCurrency.toUpperCase();
+        await txn.insert('transactions', {
+          'accountId': cardAccountId,
+          'account': card['name'],
+          'category': isCharge ? 'Otros gastos' : 'Ajuste de deuda',
+          'amount': absOriginal,
+          'type': isCharge ? 'EXPENSE' : 'REIMBURSEMENT',
+          'date': date,
+          'description':
+              adjustmentDescription ??
+              (isCharge
+                  ? 'Ajuste de deuda / intereses de tarjeta'
+                  : 'Ajuste / descuento de deuda de tarjeta'),
+          'paidBy': paidBy,
+          'memberId': memberId,
+          'householdId': null,
+          'currency': paymentCurrency,
+          'isHousehold': 0,
+          'isHouseholdShared': 0,
+          'accountAmount': absAccount,
+          'exchangeRate': sameCurrency ? null : cardExchangeRate,
+          'exchangeRateSource': sameCurrency
+              ? 'SAME_CURRENCY'
+              : exchangeRateSource,
+          'exchangeRateProvider': sameCurrency ? null : exchangeRateProvider,
+          'exchangeRateDate': sameCurrency ? null : exchangeRateDate,
+          'installmentPlanId': settlementInstallmentPlanId,
+          'is_synced': 0,
+        });
+        final adjustmentModifier = isCharge ? -absAccount : absAccount;
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+          [adjustmentModifier, cardAccountId],
+        );
+      }
+
+      if (hasPayment) {
+        final roundedPayment = double.parse(paymentAmount.toStringAsFixed(2));
+        final roundedCardAccountAmount = double.parse(
+          cardPaymentAccountAmount.toStringAsFixed(2),
+        );
+        final sameCardCurrency =
+            cardCurrency.toUpperCase() == paymentCurrency.toUpperCase();
+
+        if (sourceAccountId != null) {
+          final sourceRows = await txn.query(
+            'accounts',
+            where: 'id = ?',
+            whereArgs: [sourceAccountId],
+            limit: 1,
+          );
+          if (sourceRows.isEmpty) {
+            throw StateError('No existe la cuenta de origen seleccionada.');
+          }
+          final source = sourceRows.first;
+          final sourceCurrency = source['currency'] as String? ?? 'PEN';
+          final sourceSupportsCurrency =
+              ExchangeRateService.accountSupportsCurrency(
+                accountCurrency: sourceCurrency,
+                transactionCurrency: paymentCurrency,
+                multiCurrency:
+                    source['multiCurrency'] == 1 ||
+                    source['multiCurrency'] == true,
+              );
+          if (!sourceSupportsCurrency &&
+              !ExchangeRateService.supportsConversion(
+                from: paymentCurrency,
+                to: sourceCurrency,
+              )) {
+            throw StateError(
+              'La cuenta de origen no admite pagos en $paymentCurrency.',
+            );
+          }
+          final roundedSourceAccountAmount = double.parse(
+            (sourcePaymentAccountAmount ?? roundedPayment).toStringAsFixed(2),
+          );
+          final sameSourceCurrency =
+              sourceCurrency.toUpperCase() == paymentCurrency.toUpperCase();
+          final transferId = _newStableId();
+
+          await txn.insert('transactions', {
+            'accountId': sourceAccountId,
+            'account': source['name'],
+            'category': 'Transferencias',
+            'amount': roundedPayment,
+            'type': 'EXPENSE',
+            'date': date,
+            'description': '$description (${card['name']})',
+            'paidBy': paidBy,
+            'memberId': memberId,
+            'householdId': householdId,
+            'currency': paymentCurrency,
+            'transactionMethod': 'Transferencia entre mis cuentas',
+            'transferId': transferId,
+            'transferAccountId': cardAccountId,
+            'accountAmount': roundedSourceAccountAmount,
+            'exchangeRate': sameSourceCurrency
+                ? null
+                : (sourceExchangeRate ??
+                      roundedSourceAccountAmount / roundedPayment),
+            'exchangeRateSource': sameSourceCurrency
+                ? 'SAME_CURRENCY'
+                : exchangeRateSource,
+            'exchangeRateProvider': sameSourceCurrency
+                ? null
+                : exchangeRateProvider,
+            'exchangeRateDate': sameSourceCurrency ? null : exchangeRateDate,
+            'is_synced': 0,
+          });
+
+          await txn.insert('transactions', {
+            'accountId': cardAccountId,
+            'account': card['name'],
+            'category': 'Abono de tarjeta',
+            'amount': roundedPayment,
+            'type': 'INCOME',
+            'date': date,
+            'description': '$description (desde ${source['name']})',
+            'paidBy': paidBy,
+            'memberId': memberId,
+            'householdId': householdId,
+            'currency': paymentCurrency,
+            'transactionMethod': 'Transferencia entre mis cuentas',
+            'transferId': transferId,
+            'transferAccountId': sourceAccountId,
+            'accountAmount': roundedCardAccountAmount,
+            'exchangeRate': sameCardCurrency ? null : cardExchangeRate,
+            'exchangeRateSource': sameCardCurrency
+                ? 'SAME_CURRENCY'
+                : exchangeRateSource,
+            'exchangeRateProvider': sameCardCurrency
+                ? null
+                : exchangeRateProvider,
+            'exchangeRateDate': sameCardCurrency ? null : exchangeRateDate,
+            'installmentPlanId': settlementInstallmentPlanId,
+            'is_synced': 0,
+          });
+
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance - ? WHERE id = ?',
+            [roundedSourceAccountAmount, sourceAccountId],
+          );
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+            [roundedCardAccountAmount, cardAccountId],
+          );
+        } else {
+          await txn.insert('transactions', {
+            'accountId': cardAccountId,
+            'account': card['name'],
+            'category': 'Abono de tarjeta',
+            'amount': roundedPayment,
+            'type': 'INCOME',
+            'date': date,
+            'description': description,
+            'paidBy': paidBy,
+            'memberId': memberId,
+            'householdId': null,
+            'currency': paymentCurrency,
+            'isHousehold': 0,
+            'isHouseholdShared': 0,
+            'accountAmount': roundedCardAccountAmount,
+            'exchangeRate': sameCardCurrency ? null : cardExchangeRate,
+            'exchangeRateSource': sameCardCurrency
+                ? 'SAME_CURRENCY'
+                : exchangeRateSource,
+            'exchangeRateProvider': sameCardCurrency
+                ? null
+                : exchangeRateProvider,
+            'exchangeRateDate': sameCardCurrency ? null : exchangeRateDate,
+            'installmentPlanId': settlementInstallmentPlanId,
+            'is_synced': 0,
+          });
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+            [roundedCardAccountAmount, cardAccountId],
+          );
+        }
+      }
+
+      for (final planId in settledPlanIds.toSet()) {
+        final planRows = await txn.query(
+          'transactions',
+          where: 'installmentPlanId = ? AND type = ?',
+          whereArgs: [planId, 'EXPENSE'],
+          limit: 1,
+        );
+        if (planRows.isEmpty) continue;
+        final planTransactions = await txn.query(
+          'transactions',
+          where: 'installmentPlanId = ?',
+          whereArgs: [planId],
+        );
+        final settledPaid = CardDebtSettlementService.settledBasePaidValue(
+          plan: planRows.first,
+          transactions: planTransactions,
+        );
+        await txn.update(
+          'transactions',
+          {
+            'installmentPaid': settledPaid,
+            'installmentPrincipalRemaining':
+                planId == settlementInstallmentPlanId
+                ? (installmentPrincipalBalanceAfterPayment ?? 0)
+                : 0,
+            'is_synced': 0,
+          },
+          where: 'installmentPlanId = ? AND type = ?',
+          whereArgs: [planId, 'EXPENSE'],
+        );
+      }
+      if (settlementInstallmentPlanId != null &&
+          installmentPrincipalBalanceAfterPayment != null &&
+          !settledPlanIds.contains(settlementInstallmentPlanId)) {
+        await txn.update(
+          'transactions',
+          {
+            'installmentPrincipalRemaining':
+                installmentPrincipalBalanceAfterPayment,
+            'is_synced': 0,
+          },
+          where: 'installmentPlanId = ? AND type = ?',
+          whereArgs: [settlementInstallmentPlanId, 'EXPENSE'],
+        );
+      }
+    });
   }
 
   static Future<Map<String, dynamic>> getLocalHouseholdSettlement({

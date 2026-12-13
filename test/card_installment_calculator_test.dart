@@ -24,6 +24,26 @@ void main() {
     );
   });
 
+  test('estimates capital remaining after an installment payment', () {
+    final remaining = CardInstallmentCalculator.remainingPrincipalAfterPayments(
+      principal: 200,
+      installments: 7,
+      paidInstallments: 1,
+      annualTeaPercent: 95.89,
+      installmentAmount: 35.53,
+    );
+
+    expect(remaining, closeTo(176, 0.1));
+    expect(remaining, lessThan(35.53 * 6));
+    expect(
+      CardInstallmentCalculator.installmentInterest(
+        principal: 200,
+        annualTeaPercent: 95.89,
+      ),
+      greaterThan(0),
+    );
+  });
+
   test('rejects invalid principal, installment count, and TEA', () {
     expect(
       () => CardInstallmentCalculator.estimateFixedInstallment(
