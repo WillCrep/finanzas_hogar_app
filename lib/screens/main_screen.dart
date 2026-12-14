@@ -23,9 +23,9 @@ import 'dart:io';
 import '../theme/app_theme.dart';
 import '../widgets/animated_bank_card.dart';
 import '../widgets/animated_kpi_card.dart';
-import '../widgets/financial_charts_section.dart';
 import '../widgets/category_icon.dart';
 import '../widgets/transaction_history_list.dart';
+import 'financial_charts_screen.dart';
 import 'ai_assistant_screen.dart';
 import 'location_picker_screen.dart';
 import 'account_detail_screen.dart';
@@ -473,6 +473,33 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
+  void _openFinancialCharts() {
+    if (isLoading) return;
+    final chartTransactions = allTransactions
+        .where((transaction) {
+          final isHousehold =
+              transaction['isHousehold'] == true ||
+              transaction['isHousehold'] == 1;
+          return currentScope == 'ALL' ||
+              (currentScope == 'HOUSEHOLD' && isHousehold) ||
+              (currentScope == 'PERSONAL' && !isHousehold);
+        })
+        .map((transaction) => Map<String, dynamic>.from(transaction))
+        .toList();
+
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: const Text('Gráficos')),
+          body: FinancialChartsScreen(
+            accounts: accounts.cast<Map<String, dynamic>>(),
+            transactions: chartTransactions,
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _openAiAssistant() async {
     if (isLoading) return;
 
@@ -665,7 +692,12 @@ class _MainScreenState extends State<MainScreen> {
       Map<String, num> monthlyTotalsByCurrency(String type) {
         final totals = <String, num>{};
         for (final transaction in monthlyTransactions.where(
-          (transaction) => transaction['type'] == type,
+          (transaction) =>
+              transaction['type'] == type &&
+              transaction['transferId'] == null &&
+              transaction['transactionMethod'] != 'Pago de tarjeta' &&
+              transaction['category'] != 'Pago de tarjeta' &&
+              transaction['category'] != 'Abono de tarjeta',
         )) {
           final account = localAccounts.firstWhere(
             (account) => account['id'] == transaction['accountId'],
@@ -828,7 +860,11 @@ class _MainScreenState extends State<MainScreen> {
         transaction['type'] == 'INCOME' ||
         transaction['type'] == 'REIMBURSEMENT';
     final isReimbursement = transaction['type'] == 'REIMBURSEMENT';
-    final isTransfer = transaction['transferId'] != null;
+    final isCardPayment =
+        transaction['transactionMethod'] == 'Pago de tarjeta' ||
+        transaction['category'] == 'Pago de tarjeta' ||
+        transaction['category'] == 'Abono de tarjeta';
+    final isTransfer = transaction['transferId'] != null && !isCardPayment;
     final rawLinkedReimbursement = transaction['linkedReimbursement'];
     final linkedReimbursement = rawLinkedReimbursement is Map
         ? rawLinkedReimbursement
@@ -853,10 +889,12 @@ class _MainScreenState extends State<MainScreen> {
             )['currency']
             as String? ??
         currency;
-    final displayAmount = isTransfer
+    final displayAmount = isTransfer || isCardPayment
         ? transaction['accountAmount'] as num? ?? transaction['amount'] as num
         : transaction['amount'] as num;
-    final displayCurrency = isTransfer ? accountCurrency : currency;
+    final displayCurrency = isTransfer || isCardPayment
+        ? accountCurrency
+        : currency;
 
     showModalBottomSheet<void>(
       context: context,
@@ -877,9 +915,13 @@ class _MainScreenState extends State<MainScreen> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '${isIncome ? '+' : '-'}${_format(displayAmount, displayCurrency)}',
+                  '${isCardPayment ? (isIncome ? '+' : '-') : (isIncome ? '+' : '-')}${_format(displayAmount, displayCurrency)}',
                   style: TextStyle(
-                    color: isIncome
+                    color: isCardPayment
+                        ? AppColors.pastelHoney
+                        : isTransfer
+                        ? AppColors.pastelLavender
+                        : isIncome
                         ? AppColors.pastelMint
                         : AppColors.pastelCoral,
                     fontSize: 20,
@@ -994,7 +1036,11 @@ class _MainScreenState extends State<MainScreen> {
                 ),
                 _transactionDetailRow(
                   'Tipo',
-                  isReimbursement
+                  isCardPayment
+                      ? 'Pago de tarjeta'
+                      : isTransfer
+                      ? 'Transferencia entre cuentas propias'
+                      : isReimbursement
                       ? 'Reembolso'
                       : isIncome
                       ? 'Ingreso'
@@ -1055,7 +1101,9 @@ class _MainScreenState extends State<MainScreen> {
                 const SizedBox(height: 12),
                 Row(
                   children: [
-                    if (transaction['transferId'] == null && !isReimbursement)
+                    if (transaction['transferId'] == null &&
+                        !isReimbursement &&
+                        !isCardPayment)
                       Expanded(
                         child: OutlinedButton.icon(
                           onPressed: () {
@@ -1072,7 +1120,9 @@ class _MainScreenState extends State<MainScreen> {
                           label: const Text('Editar'),
                         ),
                       ),
-                    if (transaction['transferId'] == null && !isReimbursement)
+                    if (transaction['transferId'] == null &&
+                        !isReimbursement &&
+                        !isCardPayment)
                       const SizedBox(width: 8),
                     Expanded(
                       child: FilledButton.tonalIcon(
@@ -1842,6 +1892,11 @@ class _MainScreenState extends State<MainScreen> {
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.insert_chart_outlined),
+            tooltip: 'Gráficos',
+            onPressed: isLoading ? null : _openFinancialCharts,
+          ),
+          IconButton(
             icon: const Icon(Icons.auto_awesome_outlined),
             tooltip: 'Asistente financiero con IA',
             onPressed: isLoading ? null : _openAiAssistant,
@@ -2023,21 +2078,6 @@ class _MainScreenState extends State<MainScreen> {
               ),
             ],
           ),
-        ),
-        const SizedBox(height: 20),
-        FinancialChartsSection(
-          accounts: accounts.cast<Map<String, dynamic>>(),
-          transactions: allTransactions
-              .where((transaction) {
-                final isHousehold =
-                    transaction['isHousehold'] == true ||
-                    transaction['isHousehold'] == 1;
-                return currentScope == 'ALL' ||
-                    (currentScope == 'HOUSEHOLD' && isHousehold) ||
-                    (currentScope == 'PERSONAL' && !isHousehold);
-              })
-              .map((transaction) => Map<String, dynamic>.from(transaction))
-              .toList(),
         ),
         const SizedBox(height: 20),
 
@@ -2294,6 +2334,9 @@ class _MainScreenState extends State<MainScreen> {
           transactions: accountTransactions,
           categories: accountCategories,
           onTransactionTap: _showTransactionDetail,
+          onRegisterCardPayment: () => _showCardPaymentSimulator(
+            initialCardAccountId: account['id'] as int,
+          ),
         ),
       ),
     );
@@ -3637,7 +3680,50 @@ class _MainScreenState extends State<MainScreen> {
     );
   }
 
-  Future<void> _showCardPaymentSimulator() async {
+  Widget _cardPaymentSection({
+    required String title,
+    required IconData icon,
+    required Widget child,
+    String? subtitle,
+  }) {
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(icon, size: 19, color: AppColors.pastelLavender),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (subtitle != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                subtitle,
+                style: const TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+            ],
+            const SizedBox(height: 12),
+            child,
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showCardPaymentSimulator({int? initialCardAccountId}) async {
     final creditCards = accounts
         .where(
           (account) => (account['type'] as String? ?? '')
@@ -3664,11 +3750,17 @@ class _MainScreenState extends State<MainScreen> {
         for (final row in rows) row['billingMonth'] as String: row,
       };
     }
-    var selectedAccountId = creditCards.first['id'] as int;
+    var selectedAccountId =
+        creditCards.any((account) => account['id'] == initialCardAccountId)
+        ? initialCardAccountId!
+        : creditCards.first['id'] as int;
+    final initialSelectedCard = creditCards.firstWhere(
+      (account) => account['id'] == selectedAccountId,
+    );
     var selectedPaymentCurrency =
-        creditCards.first['currency'] as String? ?? 'PEN';
+        initialSelectedCard['currency'] as String? ?? 'PEN';
     var paymentMode = 'MONTHLY';
-    var cutoffDate = _defaultStatementDate(creditCards.first, DateTime.now());
+    var cutoffDate = _defaultStatementDate(initialSelectedCard, DateTime.now());
     final initialDebt =
         _creditCardDebtByCurrency(selectedAccountId)[selectedPaymentCurrency] ??
         0;
@@ -3855,487 +3947,658 @@ class _MainScreenState extends State<MainScreen> {
           return SafeArea(
             child: Padding(
               padding: EdgeInsets.only(
-                left: 20,
-                right: 20,
-                top: 18,
-                bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+                left: 12,
+                right: 12,
+                top: 10,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 12,
               ),
-              child: Material(
-                color: Theme.of(ctx).cardColor,
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(24),
-                ),
-                child: SingleChildScrollView(
-                  child: Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Simular / pagar tarjeta',
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        const Text(
-                          'El simulador no guarda nada hasta que confirmes el pago o ajuste.',
-                          style: TextStyle(fontSize: 12, color: Colors.grey),
-                        ),
-                        const SizedBox(height: 16),
-                        DropdownButtonFormField<int>(
-                          initialValue: selectedAccountId,
-                          decoration: const InputDecoration(
-                            labelText: 'Tarjeta',
-                            prefixIcon: Icon(Icons.credit_card_outlined),
-                          ),
-                          items: creditCards
-                              .map(
-                                (account) => DropdownMenuItem<int>(
-                                  value: account['id'] as int,
-                                  child: Text(account['name'] as String),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (value) => setM(() {
-                            selectedAccountId = value!;
-                            final account = creditCards.firstWhere(
-                              (item) => item['id'] == value,
-                            );
-                            selectedPaymentCurrency =
-                                account['currency'] as String? ?? 'PEN';
-                            cutoffDate = _defaultStatementDate(
-                              account,
-                              DateTime.now(),
-                            );
-                            syncForCardOrCurrencyChange();
-                          }),
-                        ),
-                        if (multiCurrency) ...[
-                          const SizedBox(height: 8),
-                          DropdownButtonFormField<String>(
-                            initialValue: selectedPaymentCurrency,
-                            decoration: const InputDecoration(
-                              labelText: 'Moneda del abono',
-                              prefixIcon: Icon(Icons.currency_exchange),
-                            ),
-                            items: [
-                              DropdownMenuItem(
-                                value: accountCurrency,
-                                child: Text(accountCurrency),
-                              ),
-                              if (ExchangeRateService.accountSupportsCurrency(
-                                    accountCurrency: accountCurrency,
-                                    transactionCurrency: 'USD',
-                                    multiCurrency: true,
-                                  ) &&
-                                  accountCurrency != 'USD')
-                                const DropdownMenuItem(
-                                  value: 'USD',
-                                  child: Text('USD'),
-                                ),
-                              if (ExchangeRateService.accountSupportsCurrency(
-                                    accountCurrency: accountCurrency,
-                                    transactionCurrency: 'PEN',
-                                    multiCurrency: true,
-                                  ) &&
-                                  accountCurrency != 'PEN')
-                                const DropdownMenuItem(
-                                  value: 'PEN',
-                                  child: Text('PEN'),
-                                ),
-                            ],
-                            onChanged: (value) => setM(() {
-                              selectedPaymentCurrency =
-                                  value ?? accountCurrency;
-                              syncForCardOrCurrencyChange();
-                            }),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            selectedPaymentCurrency == accountCurrency
-                                ? 'El abono se registrará en la moneda base de la tarjeta.'
-                                : 'El equivalente en $accountCurrency se calculará con el cambio del día o el que indiques.',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: Colors.grey,
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 12),
-                        _buildCardPaymentSourceSelector(
-                          sourceAccounts: sourceAccounts,
-                          selectedSourceAccountId: selectedSourceAccountId,
-                          cardName: selectedAccount['name'] as String,
-                          onChanged: (value) =>
-                              setM(() => selectedSourceAccountId = value),
-                        ),
-                        const SizedBox(height: 14),
-                        SegmentedButton<String>(
-                          segments: const [
-                            ButtonSegment(
-                              value: 'MONTHLY',
-                              label: Text('Pago del mes'),
-                            ),
-                            ButtonSegment(
-                              value: 'TOTAL',
-                              label: Text('Pago total'),
-                            ),
-                            ButtonSegment(
-                              value: 'MINIMUM',
-                              label: Text('Pago mínimo'),
-                            ),
-                            ButtonSegment(
-                              value: 'ADVANCE',
-                              label: Text('Adelanto'),
-                            ),
-                          ],
-                          selected: {paymentMode},
-                          onSelectionChanged: (selection) => setM(() {
-                            paymentMode = selection.first;
-                            if (paymentMode == 'TOTAL') {
-                              targetDebtCtrl.text = debt.toStringAsFixed(2);
-                              amountCtrl.clear();
-                              settledPlanIds = pendingPlans
-                                  .map(
-                                    (plan) =>
-                                        plan['installmentPlanId'] as String,
-                                  )
-                                  .toSet();
-                            } else {
-                              if (!adjustDebtEnabled) {
-                                targetDebtCtrl.text = debt.toStringAsFixed(2);
-                              }
-                              if (paymentMode == 'MONTHLY' ||
-                                  paymentMode == 'MINIMUM') {
-                                amountCtrl.clear();
-                              }
-                            }
-                          }),
-                        ),
-                        const SizedBox(height: 12),
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.event_outlined),
-                          title: const Text('Periodo de facturación'),
-                          subtitle: Text(
-                            'Compras desde ${DateFormat('dd/MM/yyyy').format(periodStart)} '
-                            'hasta ${DateFormat('dd/MM/yyyy').format(cutoffDate)}\n'
-                            'Corte: ${DateFormat('dd/MM/yyyy').format(cutoffDate)}'
-                            ' • Pago límite: ${DateFormat('dd/MM/yyyy').format(paymentDueDate)}',
-                          ),
-                          trailing: const Icon(Icons.edit_calendar_outlined),
-                          onTap: () => _editCardPaymentSchedule(
-                            selectedAccount,
-                            cutoffDate,
-                            paymentDueDate,
-                            schedulesByAccount,
-                            setM,
-                            (statement, payment) {
-                              cutoffDate = statement;
-                            },
-                          ),
-                        ),
-                        if (paymentMode != 'TOTAL')
-                          SwitchListTile.adaptive(
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text(
-                              'Modificar deuda total real',
-                              style: TextStyle(fontSize: 14),
-                            ),
-                            subtitle: const Text(
-                              'Úsalo si tu banco muestra otra deuda por intereses o comisiones.',
-                              style: TextStyle(fontSize: 12),
-                            ),
-                            value: adjustDebtEnabled,
-                            onChanged: (value) => setM(() {
-                              adjustDebtEnabled = value;
-                              if (value) {
-                                targetDebtCtrl.text = debt.toStringAsFixed(2);
-                              }
-                            }),
-                          ),
-                        if (paymentMode == 'TOTAL' || adjustDebtEnabled) ...[
-                          TextField(
-                            controller: targetDebtCtrl,
-                            keyboardType: const TextInputType.numberWithOptions(
-                              decimal: true,
-                            ),
-                            onChanged: (_) => setM(() {}),
-                            decoration: InputDecoration(
-                              labelText:
-                                  'Deuda total real ($selectedPaymentCurrency)',
-                              helperText:
-                                  'Deuda calculada en la app: ${_format(debt, selectedPaymentCurrency)}. Modifícala si hay intereses o diferencias.',
-                              prefixIcon: const Icon(Icons.tune_outlined),
-                              prefixText: selectedPaymentCurrency == 'USD'
-                                  ? 'US\$ '
-                                  : selectedPaymentCurrency == 'PEN'
-                                  ? 'S/ '
-                                  : '$selectedPaymentCurrency ',
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        if (paymentMode == 'ADVANCE') ...[
-                          TextField(
-                            controller: amountCtrl,
-                            autofocus: true,
-                            keyboardType: const TextInputType.numberWithOptions(
-                              decimal: true,
-                            ),
-                            onChanged: (_) => setM(() {}),
-                            decoration: InputDecoration(
-                              labelText:
-                                  'Monto del adelanto (0 = solo ajustar)',
-                              prefixText: selectedPaymentCurrency == 'USD'
-                                  ? 'US\$ '
-                                  : selectedPaymentCurrency == 'PEN'
-                                  ? 'S/ '
-                                  : '$selectedPaymentCurrency ',
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        if (needsExchangeRate) ...[
-                          TextField(
-                            controller: manualRateCtrl,
-                            keyboardType: const TextInputType.numberWithOptions(
-                              decimal: true,
-                            ),
-                            decoration: const InputDecoration(
-                              labelText: 'Tipo de cambio USD/PEN (opcional)',
-                              hintText: 'Vacío = usar cambio del día',
-                              prefixIcon: Icon(Icons.currency_exchange),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        if (paymentMode == 'TOTAL') ...[
-                          const SizedBox(height: 6),
-                          const Text(
-                            'Detalle de deudas del pago total',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                            ),
-                          ),
-                          const Text(
-                            'Selecciona los planes que quedarán marcados como liquidados. El abono total también cubre los demás consumos de la tarjeta.',
-                            style: TextStyle(fontSize: 11, color: Colors.grey),
-                          ),
-                          if (otherCardDebt > 0.005)
-                            ListTile(
-                              contentPadding: EdgeInsets.zero,
-                              dense: true,
-                              leading: const Icon(Icons.credit_card_outlined),
-                              title: const Text('Otros consumos y cargos'),
-                              subtitle: const Text(
-                                'No pertenecen a los planes de cuotas',
-                              ),
-                              trailing: Text(
-                                _format(otherCardDebt, selectedPaymentCurrency),
-                              ),
-                            ),
-                          if (pendingPlans.isEmpty)
-                            const Padding(
-                              padding: EdgeInsets.symmetric(vertical: 8),
-                              child: Text(
-                                'No hay planes de cuotas pendientes en esta moneda.',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: Colors.grey,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 620),
+                  child: Material(
+                    color: Theme.of(ctx).cardColor,
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(24),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: SingleChildScrollView(
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Center(
+                              child: Container(
+                                width: 36,
+                                height: 4,
+                                decoration: BoxDecoration(
+                                  color: Theme.of(ctx)
+                                      .colorScheme
+                                      .onSurfaceVariant
+                                      .withValues(alpha: 0.3),
+                                  borderRadius: BorderRadius.circular(4),
                                 ),
                               ),
                             ),
-                          ...pendingPlans.map((plan) {
-                            final planId = plan['installmentPlanId'] as String;
-                            final total = (plan['installmentTotal'] as num)
-                                .toInt();
-                            final pending =
-                                CardDebtSettlementService.pendingInstallmentsCount(
-                                  plan,
-                                  allTransactions.cast<Map<String, dynamic>>(),
-                                );
-                            final planTitle =
-                                plan['description']?.toString().isNotEmpty ==
-                                    true
-                                ? plan['description'].toString()
-                                : 'Compra en cuotas';
-                            return CheckboxListTile(
-                              contentPadding: EdgeInsets.zero,
-                              dense: true,
-                              value: settledPlanIds.contains(planId),
-                              title: Text(planTitle),
-                              subtitle: Text(
-                                '${_format(planBalances[planId] ?? 0, selectedPaymentCurrency)} • $pending de $total cuotas pendientes',
-                              ),
-                              onChanged: (checked) => setM(() {
-                                if (checked == true) {
-                                  settledPlanIds.add(planId);
-                                } else {
-                                  settledPlanIds.remove(planId);
-                                }
-                              }),
-                            );
-                          }),
-                        ],
-                        if (paymentMode == 'MONTHLY') ...[
-                          const SizedBox(height: 6),
-                          const Text(
-                            'Detalle de deudas del pago del mes',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                            ),
-                          ),
-                          const Text(
-                            'Incluye las cuotas pendientes y los consumos del periodo seleccionado.',
-                            style: TextStyle(fontSize: 11, color: Colors.grey),
-                          ),
-                          if (monthlyPaymentDetails.isEmpty)
-                            const Padding(
-                              padding: EdgeInsets.symmetric(vertical: 8),
-                              child: Text(
-                                'No hay cuotas ni consumos en este periodo.',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: Colors.grey,
+                            const SizedBox(height: 14),
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.credit_card_outlined,
+                                  color: AppColors.pastelLavender,
                                 ),
-                              ),
-                            )
-                          else
-                            ...monthlyPaymentDetails.map(
-                              (detail) => ListTile(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                title: Text(detail['title'] as String),
-                                subtitle: Text(detail['subtitle'] as String),
-                                trailing: Text(
-                                  _format(
-                                    (detail['amount'] as num).toDouble(),
-                                    detail['currency'] as String,
+                                const SizedBox(width: 10),
+                                const Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Pago de tarjeta',
+                                        style: TextStyle(
+                                          fontSize: 20,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                      SizedBox(height: 2),
+                                      Text(
+                                        'Revisa el cálculo antes de registrar.',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.grey,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
+                                IconButton(
+                                  tooltip: 'Cerrar',
+                                  onPressed: () => Navigator.pop(ctx),
+                                  icon: const Icon(Icons.close),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 16),
+                            _cardPaymentSection(
+                              title: 'Tarjeta y origen del dinero',
+                              icon: Icons.account_balance_wallet_outlined,
+                              child: Column(
+                                children: [
+                                  DropdownButtonFormField<int>(
+                                    initialValue: selectedAccountId,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Tarjeta',
+                                      prefixIcon: Icon(
+                                        Icons.credit_card_outlined,
+                                      ),
+                                    ),
+                                    items: creditCards
+                                        .map(
+                                          (account) => DropdownMenuItem<int>(
+                                            value: account['id'] as int,
+                                            child: Text(
+                                              account['name'] as String,
+                                            ),
+                                          ),
+                                        )
+                                        .toList(),
+                                    onChanged: (value) => setM(() {
+                                      selectedAccountId = value!;
+                                      final account = creditCards.firstWhere(
+                                        (item) => item['id'] == value,
+                                      );
+                                      selectedPaymentCurrency =
+                                          account['currency'] as String? ??
+                                          'PEN';
+                                      cutoffDate = _defaultStatementDate(
+                                        account,
+                                        DateTime.now(),
+                                      );
+                                      syncForCardOrCurrencyChange();
+                                    }),
+                                  ),
+                                  if (multiCurrency) ...[
+                                    const SizedBox(height: 8),
+                                    DropdownButtonFormField<String>(
+                                      initialValue: selectedPaymentCurrency,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Moneda del abono',
+                                        prefixIcon: Icon(
+                                          Icons.currency_exchange,
+                                        ),
+                                      ),
+                                      items: [
+                                        DropdownMenuItem(
+                                          value: accountCurrency,
+                                          child: Text(accountCurrency),
+                                        ),
+                                        if (ExchangeRateService.accountSupportsCurrency(
+                                              accountCurrency: accountCurrency,
+                                              transactionCurrency: 'USD',
+                                              multiCurrency: true,
+                                            ) &&
+                                            accountCurrency != 'USD')
+                                          const DropdownMenuItem(
+                                            value: 'USD',
+                                            child: Text('USD'),
+                                          ),
+                                        if (ExchangeRateService.accountSupportsCurrency(
+                                              accountCurrency: accountCurrency,
+                                              transactionCurrency: 'PEN',
+                                              multiCurrency: true,
+                                            ) &&
+                                            accountCurrency != 'PEN')
+                                          const DropdownMenuItem(
+                                            value: 'PEN',
+                                            child: Text('PEN'),
+                                          ),
+                                      ],
+                                      onChanged: (value) => setM(() {
+                                        selectedPaymentCurrency =
+                                            value ?? accountCurrency;
+                                        syncForCardOrCurrencyChange();
+                                      }),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      selectedPaymentCurrency == accountCurrency
+                                          ? 'El abono se registrará en la moneda base de la tarjeta.'
+                                          : 'El equivalente en $accountCurrency se calculará con el cambio del día o el que indiques.',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.grey,
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(height: 8),
+                                  _buildCardPaymentSourceSelector(
+                                    sourceAccounts: sourceAccounts,
+                                    selectedSourceAccountId:
+                                        selectedSourceAccountId,
+                                    cardName: selectedAccount['name'] as String,
+                                    onChanged: (value) => setM(
+                                      () => selectedSourceAccountId = value,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                        ],
-                        if (exceedsTargetDebt) ...[
-                          const SizedBox(height: 6),
-                          Text(
-                            'El pago supera la deuda total (${_format(simulation.targetDebt, selectedPaymentCurrency)}). Activa o edita "Deuda total real" si incluye intereses.',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: AppColors.pastelCoral,
+                            const SizedBox(height: 10),
+                            _cardPaymentSection(
+                              title: '¿Cuánto quieres pagar?',
+                              icon: Icons.payments_outlined,
+                              subtitle:
+                                  'Elige una opción para calcular el abono.',
+                              child: DropdownButtonFormField<String>(
+                                initialValue: paymentMode,
+                                decoration: const InputDecoration(
+                                  labelText: 'Tipo de pago',
+                                  prefixIcon: Icon(Icons.tune_outlined),
+                                ),
+                                items: const [
+                                  DropdownMenuItem(
+                                    value: 'MONTHLY',
+                                    child: Text('Pago del mes'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: 'TOTAL',
+                                    child: Text('Pago total'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: 'MINIMUM',
+                                    child: Text('Pago mínimo'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: 'ADVANCE',
+                                    child: Text('Adelanto'),
+                                  ),
+                                ],
+                                onChanged: (value) {
+                                  if (value == null) return;
+                                  setM(() {
+                                    paymentMode = value;
+                                    if (paymentMode == 'TOTAL') {
+                                      targetDebtCtrl.text = debt
+                                          .toStringAsFixed(2);
+                                      amountCtrl.clear();
+                                      settledPlanIds = pendingPlans
+                                          .map(
+                                            (plan) =>
+                                                plan['installmentPlanId']
+                                                    as String,
+                                          )
+                                          .toSet();
+                                    } else {
+                                      if (!adjustDebtEnabled) {
+                                        targetDebtCtrl.text = debt
+                                            .toStringAsFixed(2);
+                                      }
+                                      if (paymentMode == 'MONTHLY' ||
+                                          paymentMode == 'MINIMUM') {
+                                        amountCtrl.clear();
+                                      }
+                                    }
+                                  });
+                                },
+                              ),
                             ),
-                          ),
-                        ],
-                        Card(
-                          color: AppColors.pastelHoney.withValues(alpha: 0.12),
-                          child: Padding(
-                            padding: const EdgeInsets.all(14),
-                            child: Column(
-                              children: [
-                                if (paymentMode == 'MINIMUM') ...[
+                            const SizedBox(height: 10),
+                            _cardPaymentSection(
+                              title: 'Periodo de facturación',
+                              icon: Icons.event_outlined,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
                                   Text(
-                                    minimumIsInformed
-                                        ? 'Pago mínimo informado por el estado de cuenta'
-                                        : 'Pago mínimo estimado con $minimumPercentage%',
+                                    'Compras: ${DateFormat('dd/MM/yyyy').format(periodStart)} – ${DateFormat('dd/MM/yyyy').format(cutoffDate)}',
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'Corte ${DateFormat('dd/MM/yyyy').format(cutoffDate)}  ·  Vence ${DateFormat('dd/MM/yyyy').format(paymentDueDate)}',
                                     style: const TextStyle(
                                       fontSize: 12,
                                       color: Colors.grey,
                                     ),
                                   ),
-                                  const SizedBox(height: 6),
-                                ],
-                                for (final entry in debtBalances.entries)
-                                  if (entry.value > 0.005)
-                                    _paymentSimulationRow(
-                                      'Deuda en ${entry.key}',
-                                      entry.value,
-                                      currency: entry.key,
-                                    ),
-                                if (simulation.hasAdjustment) ...[
-                                  _paymentSimulationRow(
-                                    simulation.isInterestOrCharge
-                                        ? 'Ajuste (+ intereses / cargo)'
-                                        : 'Ajuste (- descuento / diferencia)',
-                                    simulation.adjustmentAmount,
-                                    currency: selectedPaymentCurrency,
-                                    showSigned: true,
-                                  ),
-                                  _paymentSimulationRow(
-                                    'Deuda total ajustada ($selectedPaymentCurrency)',
-                                    simulation.targetDebt,
-                                    currency: selectedPaymentCurrency,
-                                  ),
-                                ],
-                                _paymentSimulationRow(
-                                  paymentMode == 'MONTHLY'
-                                      ? 'Pago del mes estimado ($selectedPaymentCurrency)'
-                                      : 'Abono a registrar ($selectedPaymentCurrency)',
-                                  simulation.paymentAmount,
-                                  currency: selectedPaymentCurrency,
-                                ),
-                                const Divider(),
-                                _paymentSimulationRow(
-                                  'Deuda $selectedPaymentCurrency después del pago',
-                                  simulation.debtAfterPayment,
-                                  currency: selectedPaymentCurrency,
-                                  emphasize: true,
-                                ),
-                                if (paymentMode == 'MONTHLY')
-                                  const Text(
-                                    'Incluye una cuota de cada compra financiada pendiente y gastos no financiados del mes seleccionado.',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: Colors.grey,
+                                  const SizedBox(height: 8),
+                                  Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: OutlinedButton.icon(
+                                      onPressed: () => _editCardPaymentSchedule(
+                                        selectedAccount,
+                                        cutoffDate,
+                                        paymentDueDate,
+                                        schedulesByAccount,
+                                        setM,
+                                        (statement, payment) {
+                                          cutoffDate = statement;
+                                        },
+                                      ),
+                                      icon: const Icon(
+                                        Icons.edit_calendar_outlined,
+                                        size: 18,
+                                      ),
+                                      label: const Text('Editar fechas'),
                                     ),
                                   ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
+                            const SizedBox(height: 10),
+                            _cardPaymentSection(
+                              title: 'Ajustes del pago',
+                              icon: Icons.settings_outlined,
+                              child: Column(
+                                children: [
+                                  if (paymentMode != 'TOTAL')
+                                    SwitchListTile.adaptive(
+                                      contentPadding: EdgeInsets.zero,
+                                      dense: true,
+                                      title: const Text(
+                                        'Modificar deuda total real',
+                                        style: TextStyle(fontSize: 14),
+                                      ),
+                                      subtitle: const Text(
+                                        'Úsalo si tu banco muestra otra deuda por intereses o comisiones.',
+                                        style: TextStyle(fontSize: 12),
+                                      ),
+                                      value: adjustDebtEnabled,
+                                      onChanged: (value) => setM(() {
+                                        adjustDebtEnabled = value;
+                                        if (value) {
+                                          targetDebtCtrl.text = debt
+                                              .toStringAsFixed(2);
+                                        }
+                                      }),
+                                    ),
+                                  if (paymentMode == 'TOTAL' ||
+                                      adjustDebtEnabled) ...[
+                                    TextField(
+                                      controller: targetDebtCtrl,
+                                      keyboardType:
+                                          const TextInputType.numberWithOptions(
+                                            decimal: true,
+                                          ),
+                                      onChanged: (_) => setM(() {}),
+                                      decoration: InputDecoration(
+                                        labelText:
+                                            'Deuda total real ($selectedPaymentCurrency)',
+                                        helperText:
+                                            'Deuda calculada en la app: ${_format(debt, selectedPaymentCurrency)}. Modifícala si hay intereses o diferencias.',
+                                        prefixIcon: const Icon(
+                                          Icons.tune_outlined,
+                                        ),
+                                        prefixText:
+                                            selectedPaymentCurrency == 'USD'
+                                            ? 'US\$ '
+                                            : selectedPaymentCurrency == 'PEN'
+                                            ? 'S/ '
+                                            : '$selectedPaymentCurrency ',
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            if (paymentMode == 'ADVANCE' ||
+                                needsExchangeRate) ...[
+                              _cardPaymentSection(
+                                title: 'Monto y conversión',
+                                icon: Icons.currency_exchange,
+                                child: Column(
+                                  children: [
+                                    if (paymentMode == 'ADVANCE') ...[
+                                      TextField(
+                                        controller: amountCtrl,
+                                        autofocus: true,
+                                        keyboardType:
+                                            const TextInputType.numberWithOptions(
+                                              decimal: true,
+                                            ),
+                                        onChanged: (_) => setM(() {}),
+                                        decoration: InputDecoration(
+                                          labelText:
+                                              'Monto del adelanto (0 = solo ajustar)',
+                                          prefixText:
+                                              selectedPaymentCurrency == 'USD'
+                                              ? 'US\$ '
+                                              : selectedPaymentCurrency == 'PEN'
+                                              ? 'S/ '
+                                              : '$selectedPaymentCurrency ',
+                                        ),
+                                      ),
+                                      if (needsExchangeRate)
+                                        const SizedBox(height: 10),
+                                    ],
+                                    if (needsExchangeRate)
+                                      TextField(
+                                        controller: manualRateCtrl,
+                                        keyboardType:
+                                            const TextInputType.numberWithOptions(
+                                              decimal: true,
+                                            ),
+                                        decoration: const InputDecoration(
+                                          labelText:
+                                              'Tipo de cambio USD/PEN (opcional)',
+                                          helperText:
+                                              'Déjalo vacío para usar el cambio del día.',
+                                          prefixIcon: Icon(
+                                            Icons.currency_exchange,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                            if (paymentMode == 'TOTAL' ||
+                                paymentMode == 'MONTHLY') ...[
+                              _cardPaymentSection(
+                                title: 'Detalle del cálculo',
+                                icon: Icons.receipt_long_outlined,
+                                subtitle: paymentMode == 'TOTAL'
+                                    ? 'Elige qué planes marcar como liquidados.'
+                                    : 'Cuotas y consumos considerados para este periodo.',
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    if (paymentMode == 'TOTAL') ...[
+                                      if (otherCardDebt > 0.005)
+                                        ListTile(
+                                          contentPadding: EdgeInsets.zero,
+                                          dense: true,
+                                          leading: const Icon(
+                                            Icons.credit_card_outlined,
+                                          ),
+                                          title: const Text(
+                                            'Otros consumos y cargos',
+                                          ),
+                                          subtitle: const Text(
+                                            'No pertenecen a los planes de cuotas',
+                                          ),
+                                          trailing: Text(
+                                            _format(
+                                              otherCardDebt,
+                                              selectedPaymentCurrency,
+                                            ),
+                                          ),
+                                        ),
+                                      if (pendingPlans.isEmpty)
+                                        const Padding(
+                                          padding: EdgeInsets.symmetric(
+                                            vertical: 8,
+                                          ),
+                                          child: Text(
+                                            'No hay planes de cuotas pendientes en esta moneda.',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: Colors.grey,
+                                            ),
+                                          ),
+                                        ),
+                                      ...pendingPlans.map((plan) {
+                                        final planId =
+                                            plan['installmentPlanId'] as String;
+                                        final total =
+                                            (plan['installmentTotal'] as num)
+                                                .toInt();
+                                        final pending =
+                                            CardDebtSettlementService.pendingInstallmentsCount(
+                                              plan,
+                                              allTransactions
+                                                  .cast<Map<String, dynamic>>(),
+                                            );
+                                        final planTitle =
+                                            plan['description']
+                                                    ?.toString()
+                                                    .isNotEmpty ==
+                                                true
+                                            ? plan['description'].toString()
+                                            : 'Compra en cuotas';
+                                        return CheckboxListTile(
+                                          contentPadding: EdgeInsets.zero,
+                                          dense: true,
+                                          value: settledPlanIds.contains(
+                                            planId,
+                                          ),
+                                          title: Text(planTitle),
+                                          subtitle: Text(
+                                            '${_format(planBalances[planId] ?? 0, selectedPaymentCurrency)} • $pending de $total cuotas pendientes',
+                                          ),
+                                          onChanged: (checked) => setM(() {
+                                            if (checked == true) {
+                                              settledPlanIds.add(planId);
+                                            } else {
+                                              settledPlanIds.remove(planId);
+                                            }
+                                          }),
+                                        );
+                                      }),
+                                    ],
+                                    if (paymentMode == 'MONTHLY') ...[
+                                      if (monthlyPaymentDetails.isEmpty)
+                                        const Padding(
+                                          padding: EdgeInsets.symmetric(
+                                            vertical: 8,
+                                          ),
+                                          child: Text(
+                                            'No hay cuotas ni consumos en este periodo.',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: Colors.grey,
+                                            ),
+                                          ),
+                                        )
+                                      else
+                                        ...monthlyPaymentDetails.map(
+                                          (detail) => ListTile(
+                                            contentPadding: EdgeInsets.zero,
+                                            dense: true,
+                                            title: Text(
+                                              detail['title'] as String,
+                                            ),
+                                            subtitle: Text(
+                                              detail['subtitle'] as String,
+                                            ),
+                                            trailing: Text(
+                                              _format(
+                                                (detail['amount'] as num)
+                                                    .toDouble(),
+                                                detail['currency'] as String,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ],
+                            if (exceedsTargetDebt) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                'El pago supera la deuda total (${_format(simulation.targetDebt, selectedPaymentCurrency)}). Activa o edita "Deuda total real" si incluye intereses.',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppColors.pastelCoral,
+                                ),
+                              ),
+                            ],
+                            Card(
+                              color: AppColors.pastelHoney.withValues(
+                                alpha: 0.12,
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.all(14),
+                                child: Column(
+                                  children: [
+                                    const Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: Text(
+                                        'Resumen estimado',
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    if (paymentMode == 'MINIMUM') ...[
+                                      Text(
+                                        minimumIsInformed
+                                            ? 'Pago mínimo informado por el estado de cuenta'
+                                            : 'Pago mínimo estimado con $minimumPercentage%',
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.grey,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 6),
+                                    ],
+                                    for (final entry in debtBalances.entries)
+                                      if (entry.value > 0.005)
+                                        _paymentSimulationRow(
+                                          'Deuda en ${entry.key}',
+                                          entry.value,
+                                          currency: entry.key,
+                                        ),
+                                    if (simulation.hasAdjustment) ...[
+                                      _paymentSimulationRow(
+                                        simulation.isInterestOrCharge
+                                            ? 'Ajuste (+ intereses / cargo)'
+                                            : 'Ajuste (- descuento / diferencia)',
+                                        simulation.adjustmentAmount,
+                                        currency: selectedPaymentCurrency,
+                                        showSigned: true,
+                                      ),
+                                      _paymentSimulationRow(
+                                        'Deuda total ajustada ($selectedPaymentCurrency)',
+                                        simulation.targetDebt,
+                                        currency: selectedPaymentCurrency,
+                                      ),
+                                    ],
+                                    _paymentSimulationRow(
+                                      paymentMode == 'MONTHLY'
+                                          ? 'Pago del mes estimado ($selectedPaymentCurrency)'
+                                          : 'Abono a registrar ($selectedPaymentCurrency)',
+                                      simulation.paymentAmount,
+                                      currency: selectedPaymentCurrency,
+                                    ),
+                                    const Divider(),
+                                    _paymentSimulationRow(
+                                      'Deuda $selectedPaymentCurrency después del pago',
+                                      simulation.debtAfterPayment,
+                                      currency: selectedPaymentCurrency,
+                                      emphasize: true,
+                                    ),
+                                    if (paymentMode == 'MONTHLY')
+                                      const Text(
+                                        'Incluye una cuota de cada compra financiada pendiente y gastos no financiados del mes seleccionado.',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: Colors.grey,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            SizedBox(
+                              width: double.infinity,
+                              child: FilledButton.icon(
+                                onPressed: isValid
+                                    ? () async {
+                                        final desc =
+                                            simulation.paymentAmount == 0
+                                            ? 'Ajuste de deuda de tarjeta'
+                                            : paymentMode == 'MONTHLY'
+                                            ? 'Pago del mes de tarjeta'
+                                            : paymentMode == 'TOTAL'
+                                            ? 'Pago total de tarjeta'
+                                            : paymentMode == 'MINIMUM'
+                                            ? 'Pago mínimo de tarjeta'
+                                            : 'Adelanto de tarjeta';
+                                        final ok =
+                                            await _executeCardDebtPayment(
+                                              modalContext: ctx,
+                                              cardAccount: selectedAccount,
+                                              sourceAccountId:
+                                                  selectedSourceAccountId,
+                                              paymentCurrency:
+                                                  selectedPaymentCurrency,
+                                              paymentAmount:
+                                                  simulation.paymentAmount,
+                                              debtAdjustmentAmount:
+                                                  simulation.adjustmentAmount,
+                                              description: desc,
+                                              manualRateText:
+                                                  manualRateCtrl.text,
+                                              settledPlanIds:
+                                                  paymentMode == 'TOTAL'
+                                                  ? settledPlanIds.toList()
+                                                  : const [],
+                                            );
+                                        if (!ok) return;
+                                        if (ctx.mounted) Navigator.pop(ctx);
+                                        await loadLocalData();
+                                      }
+                                    : null,
+                                icon: const Icon(Icons.payments_outlined),
+                                label: Text(
+                                  actionLabel,
+                                  maxLines: 2,
+                                  textAlign: TextAlign.center,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 14),
-                        SizedBox(
-                          width: double.infinity,
-                          child: FilledButton.icon(
-                            onPressed: isValid
-                                ? () async {
-                                    final desc = simulation.paymentAmount == 0
-                                        ? 'Ajuste de deuda de tarjeta'
-                                        : paymentMode == 'MONTHLY'
-                                        ? 'Pago del mes de tarjeta'
-                                        : paymentMode == 'TOTAL'
-                                        ? 'Pago total de tarjeta'
-                                        : paymentMode == 'MINIMUM'
-                                        ? 'Pago mínimo de tarjeta'
-                                        : 'Adelanto de tarjeta';
-                                    final ok = await _executeCardDebtPayment(
-                                      modalContext: ctx,
-                                      cardAccount: selectedAccount,
-                                      sourceAccountId: selectedSourceAccountId,
-                                      paymentCurrency: selectedPaymentCurrency,
-                                      paymentAmount: simulation.paymentAmount,
-                                      debtAdjustmentAmount:
-                                          simulation.adjustmentAmount,
-                                      description: desc,
-                                      manualRateText: manualRateCtrl.text,
-                                      settledPlanIds: paymentMode == 'TOTAL'
-                                          ? settledPlanIds.toList()
-                                          : const [],
-                                    );
-                                    if (!ok) return;
-                                    if (ctx.mounted) Navigator.pop(ctx);
-                                    await loadLocalData();
-                                  }
-                                : null,
-                            icon: const Icon(Icons.payments_outlined),
-                            label: Text(actionLabel),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
@@ -4361,26 +4624,37 @@ class _MainScreenState extends State<MainScreen> {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Flexible(
+          Expanded(
             child: Text(
               label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontWeight: emphasize ? FontWeight.bold : FontWeight.normal,
               ),
             ),
           ),
           const SizedBox(width: 8),
-          Text(
-            formatted,
-            style: TextStyle(
-              fontWeight: FontWeight.bold,
-              color: emphasize
-                  ? AppColors.pastelMint
-                  : showSigned
-                  ? (amount > 0 ? AppColors.pastelCoral : AppColors.pastelMint)
-                  : null,
+          Flexible(
+            child: Text(
+              formatted,
+              maxLines: 1,
+              textAlign: TextAlign.end,
+              overflow: TextOverflow.fade,
+              softWrap: false,
+              style: TextStyle(
+                fontSize: emphasize ? 14 : 13,
+                fontWeight: FontWeight.bold,
+                color: emphasize
+                    ? AppColors.pastelMint
+                    : showSigned
+                    ? (amount > 0
+                          ? AppColors.pastelCoral
+                          : AppColors.pastelMint)
+                    : null,
+              ),
             ),
           ),
         ],
@@ -5387,6 +5661,152 @@ class _MainScreenState extends State<MainScreen> {
       return;
     }
 
+    if (debt['direction'] == 'TO_SELF') {
+      final currency = debt['currency'] as String? ?? 'PEN';
+      final destinationAccountId = debt['accountId'] as int?;
+      if (destinationAccountId == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Esta deuda no tiene una cuenta destino configurada.',
+            ),
+          ),
+        );
+        return;
+      }
+      final eligibleAccounts = accounts
+          .cast<Map<String, dynamic>>()
+          .where(
+            (account) =>
+                (account['currency'] as String? ?? 'PEN') == currency &&
+                account['id'] != destinationAccountId,
+          )
+          .toList();
+      String selectedSource = 'DEPOSIT';
+      int? selectedSourceAccountId;
+      if (eligibleAccounts.isNotEmpty) {
+        selectedSourceAccountId = eligibleAccounts.first['id'] as int;
+        selectedSource = 'ACCOUNT:$selectedSourceAccountId';
+      }
+      final ctrl = TextEditingController(
+        text: (total - paid).toStringAsFixed(2),
+      );
+      final saved = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setM) => AlertDialog(
+            title: const Text('Registrar abono'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: selectedSource,
+                  decoration: const InputDecoration(
+                    labelText: 'Origen del abono',
+                  ),
+                  items: [
+                    const DropdownMenuItem(
+                      value: 'DEPOSIT',
+                      child: Text('Depósito'),
+                    ),
+                    ...eligibleAccounts.map(
+                      (account) => DropdownMenuItem(
+                        value: 'ACCOUNT:${account['id']}',
+                        child: Text(account['name'] as String),
+                      ),
+                    ),
+                  ],
+                  onChanged: (value) {
+                    if (value == null) return;
+                    setM(() {
+                      selectedSource = value;
+                      selectedSourceAccountId = value.startsWith('ACCOUNT:')
+                          ? int.tryParse(value.substring(8))
+                          : null;
+                    });
+                  },
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: ctrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: 'Monto del abono ($currency)',
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancelar'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Guardar'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (!mounted) return;
+      if (saved != true) return;
+      final payment = double.tryParse(ctrl.text.replaceAll(',', '.')) ?? 0;
+      if (payment <= 0 || payment > total - paid + 0.005) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Ingresa un monto válido dentro del saldo pendiente.',
+            ),
+          ),
+        );
+        return;
+      }
+      final profile = localHouseholdProfile!;
+      final activeMemberId =
+          profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
+      final members = (profile['members'] as List<dynamic>)
+          .cast<Map<String, dynamic>>();
+      final member = members.firstWhere(
+        (item) => item['id'] == activeMemberId,
+        orElse: () => {
+          'id': activeMemberId,
+          'name': profile['ownerName'] as String? ?? 'Usuario',
+        },
+      );
+      try {
+        await LocalDbService.recordSelfDebtPayment(
+          debtId: debt['id'] as int,
+          destinationAccountId: destinationAccountId,
+          sourceAccountId: selectedSource == 'DEPOSIT'
+              ? null
+              : selectedSourceAccountId,
+          amount: payment,
+          date: DateFormat('yyyy-MM-dd').format(DateTime.now()),
+          memberId: activeMemberId,
+          paidBy: member['name'] as String,
+        );
+      } on ArgumentError catch (error) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(error.message.toString())));
+        }
+        return;
+      } on StateError catch (error) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(error.message)));
+        }
+        return;
+      }
+      await loadLocalData();
+      return;
+    }
+
     final ctrl = TextEditingController(text: (total - paid).toStringAsFixed(2));
     final saved = await showDialog<bool>(
       context: context,
@@ -5695,6 +6115,62 @@ class _MainScreenState extends State<MainScreen> {
         ),
         const SizedBox(height: 24),
 
+        const Row(
+          children: [
+            Icon(
+              Icons.swap_horiz_rounded,
+              color: AppColors.pastelLavender,
+              size: 18,
+            ),
+            SizedBox(width: 6),
+            Text(
+              'Movimientos entre cuentas',
+              style: TextStyle(
+                color: AppColors.pastelLavender,
+                fontWeight: FontWeight.bold,
+                fontSize: 15,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Tipos del sistema; no son categorías de ingreso ni de gasto.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            Chip(
+              avatar: Icon(
+                Icons.swap_horiz_rounded,
+                size: 18,
+                color: AppColors.pastelLavender,
+              ),
+              label: const Text('Transferencia entre cuentas'),
+              side: BorderSide(
+                color: AppColors.pastelLavender.withValues(alpha: 0.35),
+              ),
+              backgroundColor: AppColors.pastelLavender.withValues(alpha: 0.12),
+            ),
+            Chip(
+              avatar: Icon(
+                Icons.credit_card_outlined,
+                size: 18,
+                color: AppColors.pastelHoney,
+              ),
+              label: const Text('Pago de tarjeta'),
+              side: BorderSide(
+                color: AppColors.pastelHoney.withValues(alpha: 0.35),
+              ),
+              backgroundColor: AppColors.pastelHoney.withValues(alpha: 0.12),
+            ),
+          ],
+        ),
+        const SizedBox(height: 24),
+
         // 3. Patrimonio / Bienes
         const Row(
           children: [
@@ -5809,6 +6285,13 @@ class _MainScreenState extends State<MainScreen> {
               children: snapshot.data!.map((method) {
                 final isDefault = method['isDefault'] == 1;
                 final isPreferred = method['isPreferred'] == 1;
+                final methodName = (method['name'] as String).toLowerCase();
+                final specialIcon = methodName.contains('transferencia')
+                    ? Icons.swap_horiz_rounded
+                    : methodName.contains('pago de tarjeta') ||
+                          methodName.contains('abono de tarjeta')
+                    ? Icons.credit_card_outlined
+                    : null;
                 return InputChip(
                   label: Text(method['name'] as String),
                   selected: isPreferred,
@@ -5819,13 +6302,14 @@ class _MainScreenState extends State<MainScreen> {
                       : () => _confirmDeleteTransactionMethod(method),
                   deleteIcon: isDefault ? null : const Icon(Icons.close),
                   avatar: Icon(
-                    isPreferred
-                        ? Icons.star
-                        : method['appliesTo'] == 'INCOME'
-                        ? Icons.south_west
-                        : method['appliesTo'] == 'EXPENSE'
-                        ? Icons.north_east
-                        : Icons.swap_horiz,
+                    specialIcon ??
+                        (isPreferred
+                            ? Icons.star
+                            : method['appliesTo'] == 'INCOME'
+                            ? Icons.south_west
+                            : method['appliesTo'] == 'EXPENSE'
+                            ? Icons.north_east
+                            : Icons.swap_horiz),
                     size: 16,
                   ),
                 );
@@ -6660,6 +7144,43 @@ class _MainScreenState extends State<MainScreen> {
                     ),
                     onTap: () => Navigator.pop(ctx, 'manual'),
                   ),
+                  const SizedBox(height: 8),
+                  ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: AppColors.pastelLavender.withOpacity(
+                        0.2,
+                      ),
+                      child: const Icon(
+                        Icons.swap_horiz_rounded,
+                        color: AppColors.pastelLavender,
+                      ),
+                    ),
+                    title: const Text(
+                      'Transferencia entre cuentas',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    subtitle: const Text(
+                      'Mueve dinero entre tus cuentas sin registrarlo como gasto o ingreso',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    onTap: () {
+                      if (accounts.length < 2) {
+                        Navigator.pop(ctx);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Crea al menos dos cuentas para registrar una transferencia.',
+                            ),
+                          ),
+                        );
+                        return;
+                      }
+                      Navigator.pop(ctx, 'transfer');
+                    },
+                  ),
                 ],
               ),
             ),
@@ -6674,6 +7195,8 @@ class _MainScreenState extends State<MainScreen> {
       _showScanSourceSelector();
     } else if (selectedOption == 'manual') {
       await _showTxDialog();
+    } else if (selectedOption == 'transfer') {
+      await _showTxDialog(transferMode: true);
     }
   }
 
@@ -7214,7 +7737,10 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   // 1. DIÁLOGO DE TRANSACCIÓN (GASTO VS INGRESO + DESGLOSE DE PRODUCTOS)
-  Future<void> _showTxDialog({Map<String, dynamic>? prefilledData}) async {
+  Future<void> _showTxDialog({
+    Map<String, dynamic>? prefilledData,
+    bool transferMode = false,
+  }) async {
     final accounts = (initialData?['accounts'] as List<dynamic>?) ?? [];
     final allCategories = (initialData?['categories'] as List<dynamic>?) ?? [];
     final profile = localHouseholdProfile!;
@@ -7242,10 +7768,11 @@ class _MainScreenState extends State<MainScreen> {
         prefilledData?['subscriptionDueDate'] as String?;
     final isSubscriptionPayment =
         subscriptionId != null && subscriptionDueDate != null;
-    String selectedType =
-        prefilledData?['transactionType'] ??
-        prefilledData?['type'] ??
-        'EXPENSE';
+    String selectedType = transferMode
+        ? 'EXPENSE'
+        : prefilledData?['transactionType'] ??
+              prefilledData?['type'] ??
+              'EXPENSE';
     final preferredAccounts = accounts
         .where(
           (account) =>
@@ -7267,14 +7794,17 @@ class _MainScreenState extends State<MainScreen> {
         .where(
           (m) =>
               (m['appliesTo'] == selectedType || m['appliesTo'] == 'BOTH') &&
+              (transferMode ||
+                  m['name'] != 'Transferencia entre mis cuentas') &&
               (!isSubscriptionPayment ||
                   m['name'] != 'Transferencia entre mis cuentas'),
         )
         .toList();
-    var selectedMethod =
-        initialMethods.any(
-          (method) => method['name'] == prefilledData?['transactionMethod'],
-        )
+    var selectedMethod = transferMode
+        ? 'Transferencia entre mis cuentas'
+        : initialMethods.any(
+            (method) => method['name'] == prefilledData?['transactionMethod'],
+          )
         ? prefilledData!['transactionMethod'] as String
         : initialMethods.isNotEmpty
         ? initialMethods.first['name'] as String
@@ -7289,16 +7819,20 @@ class _MainScreenState extends State<MainScreen> {
         : (filteredCats.isNotEmpty ? filteredCats.first['id'] : null);
 
     bool isHome =
-        prefilledData?['isHousehold'] == 1 ||
-        prefilledData?['isHousehold'] == true;
+        !transferMode &&
+        (prefilledData?['isHousehold'] == 1 ||
+            prefilledData?['isHousehold'] == true);
     var isHouseholdShared =
-        prefilledData?['isHouseholdShared'] == 1 ||
-        prefilledData?['isHouseholdShared'] == true ||
-        (isEditing && isHome && prefilledData?['isHouseholdShared'] == null);
+        !transferMode &&
+        (prefilledData?['isHouseholdShared'] == 1 ||
+            prefilledData?['isHouseholdShared'] == true);
     var isReimbursement =
-        linkedReimbursement != null ||
-        (prefilledData?['reimbursementPerson'] as String?)?.trim().isNotEmpty ==
-            true;
+        !transferMode && linkedReimbursement != null ||
+        (!transferMode &&
+            (prefilledData?['reimbursementPerson'] as String?)
+                    ?.trim()
+                    .isNotEmpty ==
+                true);
     final activeMemberId =
         profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
     final prefilledMemberId = prefilledData?['memberId'] as String?;
@@ -7365,6 +7899,7 @@ class _MainScreenState extends State<MainScreen> {
     DateTime? dailyRateEffectiveDate;
     var dailyRateRequestId = 0;
     var showAdvancedOptions =
+        transferMode ||
         (prefilledData?['locationAddress'] as String?)?.trim().isNotEmpty ==
             true ||
         prefilledData?['items'] is List &&
@@ -7432,6 +7967,7 @@ class _MainScreenState extends State<MainScreen> {
                   final accountCurrency =
                       selectedAccount['currency'] as String? ?? 'PEN';
                   final isAccountTransfer =
+                      transferMode ||
                       selectedMethod == 'Transferencia entre mis cuentas';
                   final transferDestinationAccount =
                       isAccountTransfer &&
@@ -7626,6 +8162,8 @@ class _MainScreenState extends State<MainScreen> {
                                     ? 'EDITAR MOVIMIENTO'
                                     : isSubscriptionPayment
                                     ? 'REGISTRAR PAGO'
+                                    : transferMode
+                                    ? 'NUEVA TRANSFERENCIA'
                                     : isExpense
                                     ? 'NUEVO GASTO'
                                     : 'NUEVO INGRESO',
@@ -7657,6 +8195,21 @@ class _MainScreenState extends State<MainScreen> {
                                 fontWeight: FontWeight.w600,
                                 color: AppColors.pastelSage,
                               ),
+                            ),
+                          )
+                        else if (transferMode)
+                          Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.only(bottom: 12),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: AppColors.pastelLavender.withValues(
+                                alpha: 0.14,
+                              ),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Text(
+                              'Mueve dinero entre dos cuentas propias. No se registrará como ingreso ni como gasto.',
                             ),
                           )
                         else
@@ -7797,7 +8350,9 @@ class _MainScreenState extends State<MainScreen> {
                                   fontSize: 27,
                                   fontWeight: FontWeight.w700,
                                   color: isExpense
-                                      ? Theme.of(ctx).colorScheme.error
+                                      ? transferMode
+                                            ? AppColors.pastelLavender
+                                            : Theme.of(ctx).colorScheme.error
                                       : AppColors.pastelMint,
                                 ),
                                 decoration: InputDecoration(
@@ -7822,7 +8377,9 @@ class _MainScreenState extends State<MainScreen> {
                           controller: descCtrl,
                           decoration: InputDecoration(
                             labelText: 'Concepto',
-                            hintText: isExpense
+                            hintText: transferMode
+                                ? 'Ej. Ahorro mensual'
+                                : isExpense
                                 ? 'Ej. Desayuno, compras...'
                                 : 'Ej. Sueldo, venta...',
                             border: OutlineInputBorder(
@@ -7836,96 +8393,101 @@ class _MainScreenState extends State<MainScreen> {
                             ),
                           ),
                         ),
-                        const SizedBox(height: 14),
-                        Text(
-                          'Categoría',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        if (filteredCats.isEmpty)
+                        if (!transferMode) ...[
+                          const SizedBox(height: 14),
                           Text(
-                            'No hay categorías para este tipo de movimiento.',
+                            'Categoría',
                             style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
                               color: Theme.of(ctx).colorScheme.onSurfaceVariant,
                             ),
-                          )
-                        else
-                          SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: Row(
-                              children: [
-                                for (final category in filteredCats)
-                                  Padding(
-                                    padding: const EdgeInsets.only(right: 8),
-                                    child: ChoiceChip(
-                                      showCheckmark: false,
-                                      avatar: _categoryIconWidget(
-                                        Map<String, dynamic>.from(
-                                          category as Map,
-                                        ),
-                                        size: 15,
-                                        color: selectedCat == category['id']
-                                            ? _categoryAccent(selectedType)
-                                            : Theme.of(
-                                                ctx,
-                                              ).colorScheme.onSurfaceVariant,
-                                      ),
-                                      label: Text(
-                                        category['name'] as String,
-                                        style: TextStyle(
+                          ),
+                          const SizedBox(height: 8),
+                          if (filteredCats.isEmpty)
+                            Text(
+                              'No hay categorías para este tipo de movimiento.',
+                              style: TextStyle(
+                                color: Theme.of(
+                                  ctx,
+                                ).colorScheme.onSurfaceVariant,
+                              ),
+                            )
+                          else
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  for (final category in filteredCats)
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: ChoiceChip(
+                                        showCheckmark: false,
+                                        avatar: _categoryIconWidget(
+                                          Map<String, dynamic>.from(
+                                            category as Map,
+                                          ),
+                                          size: 15,
                                           color: selectedCat == category['id']
                                               ? _categoryAccent(selectedType)
-                                              : null,
+                                              : Theme.of(
+                                                  ctx,
+                                                ).colorScheme.onSurfaceVariant,
+                                        ),
+                                        label: Text(
+                                          category['name'] as String,
+                                          style: TextStyle(
+                                            color: selectedCat == category['id']
+                                                ? _categoryAccent(selectedType)
+                                                : null,
+                                          ),
+                                        ),
+                                        selected: selectedCat == category['id'],
+                                        selectedColor: _categoryAccent(
+                                          selectedType,
+                                        ).withValues(alpha: 0.16),
+                                        backgroundColor: Theme.of(ctx)
+                                            .colorScheme
+                                            .surfaceContainerHighest
+                                            .withValues(alpha: 0.3),
+                                        side: BorderSide(
+                                          color: selectedCat == category['id']
+                                              ? _categoryAccent(
+                                                  selectedType,
+                                                ).withValues(alpha: 0.55)
+                                              : Theme.of(
+                                                  ctx,
+                                                ).colorScheme.outlineVariant,
+                                        ),
+                                        onSelected: (_) => setM(
+                                          () => selectedCat =
+                                              category['id'] as int,
                                         ),
                                       ),
-                                      selected: selectedCat == category['id'],
-                                      selectedColor: _categoryAccent(
-                                        selectedType,
-                                      ).withValues(alpha: 0.16),
-                                      backgroundColor: Theme.of(ctx)
-                                          .colorScheme
-                                          .surfaceContainerHighest
-                                          .withValues(alpha: 0.3),
-                                      side: BorderSide(
-                                        color: selectedCat == category['id']
-                                            ? _categoryAccent(
-                                                selectedType,
-                                              ).withValues(alpha: 0.55)
-                                            : Theme.of(
-                                                ctx,
-                                              ).colorScheme.outlineVariant,
-                                      ),
-                                      onSelected: (_) => setM(
-                                        () =>
-                                            selectedCat = category['id'] as int,
-                                      ),
                                     ),
-                                  ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
-                        const SizedBox(height: 10),
+                          const SizedBox(height: 10),
+                        ],
                         Row(
                           children: [
-                            IconButton(
-                              tooltip: showAdvancedOptions
-                                  ? 'Ocultar opciones'
-                                  : 'Más opciones',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: () => setM(
-                                () =>
-                                    showAdvancedOptions = !showAdvancedOptions,
+                            if (!transferMode)
+                              IconButton(
+                                tooltip: showAdvancedOptions
+                                    ? 'Ocultar opciones'
+                                    : 'Más opciones',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => setM(
+                                  () => showAdvancedOptions =
+                                      !showAdvancedOptions,
+                                ),
+                                icon: Icon(
+                                  showAdvancedOptions
+                                      ? Icons.expand_less
+                                      : Icons.tune_outlined,
+                                ),
                               ),
-                              icon: Icon(
-                                showAdvancedOptions
-                                    ? Icons.expand_less
-                                    : Icons.tune_outlined,
-                              ),
-                            ),
                             const Spacer(),
                             OutlinedButton.icon(
                               style: OutlinedButton.styleFrom(
@@ -7986,219 +8548,129 @@ class _MainScreenState extends State<MainScreen> {
                             ),
                           ],
                         ),
-                        if (showAdvancedOptions) ...[
-                          const SizedBox(height: 4),
-                          ExpansionTile(
-                            tilePadding: EdgeInsets.zero,
-                            childrenPadding: const EdgeInsets.only(bottom: 8),
-                            title: const Text('Cuenta o tarjeta'),
-                            subtitle: Text(
-                              accounts.firstWhere(
-                                    (account) => account['id'] == selectedAcc,
-                                  )['name']
-                                  as String,
+                        if (showAdvancedOptions || transferMode) ...[
+                          const SizedBox(height: 10),
+                          DropdownButtonFormField<int>(
+                            initialValue: selectedAcc,
+                            decoration: InputDecoration(
+                              labelText: transferMode
+                                  ? 'Cuenta de origen'
+                                  : 'Cuenta o tarjeta',
+                              prefixIcon: const Icon(Icons.credit_card),
                             ),
-                            children: [
-                              DropdownButtonFormField<int>(
-                                value: selectedAcc,
-                                decoration: InputDecoration(
-                                  labelText: isExpense
-                                      ? 'Cuenta de origen'
-                                      : 'Cuenta de destino',
-                                  prefixIcon: const Icon(Icons.credit_card),
-                                ),
-                                items: accounts
-                                    .map(
-                                      (a) => DropdownMenuItem<int>(
-                                        value: a['id'],
-                                        child: Text(
-                                          '${a['name']} (${a['type']})',
-                                        ),
-                                      ),
-                                    )
-                                    .toList(),
-                                onChanged: (v) {
-                                  if (v == null) return;
-                                  setM(() {
-                                    selectedAcc = v;
-                                    dailyRateRequestId++;
-                                    exchangeRateCtrl.clear();
-                                    exchangeRateSource = 'MANUAL';
-                                    dailyUsdToPen = null;
-                                    dailyRateDate = null;
-                                    dailyRateProvider = null;
-                                    dailyRateEffectiveDate = null;
-                                    final account = accounts.firstWhere(
-                                      (item) => item['id'] == v,
-                                    );
-                                    final supportsMultiple =
-                                        account['multiCurrency'] == 1 ||
-                                        account['multiCurrency'] == true;
-                                    if (!supportsMultiple) {
-                                      selectedCurrency =
-                                          account['currency'] as String? ??
-                                          'PEN';
-                                    }
-                                    if (!isCreditCard()) {
-                                      isInstallmentPurchase = false;
-                                    }
-                                    updateInstallmentEstimate();
-                                  });
-                                  if (isReimbursement) {
-                                    prefillReimbursementAmount();
-                                  }
-                                },
-                              ),
-                            ],
-                          ),
-                          ExpansionTile(
-                            tilePadding: EdgeInsets.zero,
-                            childrenPadding: const EdgeInsets.only(bottom: 8),
-                            initiallyExpanded:
-                                selectedMethod ==
-                                'Transferencia entre mis cuentas',
-                            title: const Text('Medio de pago'),
-                            subtitle: Text(selectedMethod),
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: DropdownButtonFormField<String>(
-                                      value: selectedMethod,
-                                      decoration: const InputDecoration(
-                                        labelText:
-                                            'Medio / tipo de transacción',
-                                        prefixIcon: Icon(
-                                          Icons.payments_outlined,
-                                        ),
-                                      ),
-                                      items: transactionMethods
-                                          .where(
-                                            (m) =>
-                                                (m['appliesTo'] ==
-                                                        selectedType ||
-                                                    m['appliesTo'] == 'BOTH') &&
-                                                (!isSubscriptionPayment ||
-                                                    m['name'] !=
-                                                        'Transferencia entre mis cuentas'),
-                                          )
-                                          .map(
-                                            (m) => DropdownMenuItem<String>(
-                                              value: m['name'] as String,
-                                              child: Text(m['name'] as String),
-                                            ),
-                                          )
-                                          .toList(),
-                                      onChanged: (v) => setM(() {
-                                        selectedMethod = v ?? selectedMethod;
-                                        if (selectedMethod !=
-                                            'Transferencia entre mis cuentas') {
-                                          transferAccountId = null;
-                                        }
-                                      }),
+                            items: accounts
+                                .map(
+                                  (account) => DropdownMenuItem<int>(
+                                    value: account['id'],
+                                    child: Text(
+                                      '${account['name']} (${account['type']})',
                                     ),
                                   ),
-                                  IconButton(
-                                    tooltip: 'Agregar tipo',
-                                    icon: const Icon(Icons.add_circle_outline),
-                                    onPressed: () async {
-                                      final nameCtrl = TextEditingController();
-                                      final added = await showDialog<bool>(
-                                        context: ctx,
-                                        builder: (dialogCtx) => AlertDialog(
-                                          title: const Text(
-                                            'Nuevo tipo de transacción',
-                                          ),
-                                          content: TextField(
-                                            controller: nameCtrl,
-                                            autofocus: true,
-                                            decoration: const InputDecoration(
-                                              labelText: 'Nombre',
-                                            ),
-                                          ),
-                                          actions: [
-                                            TextButton(
-                                              onPressed: () => Navigator.pop(
-                                                dialogCtx,
-                                                false,
-                                              ),
-                                              child: const Text('Cancelar'),
-                                            ),
-                                            FilledButton(
-                                              onPressed: () => Navigator.pop(
-                                                dialogCtx,
-                                                nameCtrl.text.trim().isNotEmpty,
-                                              ),
-                                              child: const Text('Agregar'),
-                                            ),
-                                          ],
-                                        ),
-                                      );
-                                      if (added == true) {
-                                        try {
-                                          await LocalDbService.insertLocalTransactionMethod(
-                                            name: nameCtrl.text,
-                                            appliesTo: 'BOTH',
-                                          );
-                                          final refreshed =
-                                              await LocalDbService.getLocalTransactionMethods();
-                                          setM(() {
-                                            transactionMethods = refreshed;
-                                            selectedMethod = nameCtrl.text
-                                                .trim();
-                                          });
-                                        } on StateError catch (error) {
-                                          if (!ctx.mounted) return;
-                                          ScaffoldMessenger.of(
-                                            ctx,
-                                          ).showSnackBar(
-                                            SnackBar(
-                                              content: Text(
-                                                error.message.toString(),
-                                              ),
-                                            ),
-                                          );
-                                        }
-                                      }
-                                    },
-                                  ),
-                                ],
-                              ),
-                              if (selectedMethod ==
-                                  'Transferencia entre mis cuentas') ...[
-                                const SizedBox(height: 10),
-                                DropdownButtonFormField<int>(
-                                  value: transferAccountId,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Cuenta de destino',
-                                    prefixIcon: Icon(
-                                      Icons.account_balance_outlined,
-                                    ),
-                                  ),
-                                  items: accounts
-                                      .where((a) => a['id'] != selectedAcc)
-                                      .map(
-                                        (a) => DropdownMenuItem<int>(
-                                          value: a['id'] as int,
-                                          child: Text(a['name'] as String),
-                                        ),
-                                      )
-                                      .toList(),
-                                  onChanged: (v) => setM(() {
-                                    transferAccountId = v;
-                                    if (selectedCurrency == accountCurrency) {
-                                      exchangeRateCtrl.clear();
-                                      exchangeRateSource = 'MANUAL';
-                                      dailyUsdToPen = null;
-                                      dailyRateDate = null;
-                                      dailyRateProvider = null;
-                                      dailyRateEffectiveDate = null;
-                                    }
-                                  }),
-                                ),
-                              ],
-                            ],
+                                )
+                                .toList(),
+                            onChanged: (value) {
+                              if (value == null) return;
+                              setM(() {
+                                selectedAcc = value;
+                                dailyRateRequestId++;
+                                exchangeRateCtrl.clear();
+                                exchangeRateSource = 'MANUAL';
+                                dailyUsdToPen = null;
+                                dailyRateDate = null;
+                                dailyRateProvider = null;
+                                dailyRateEffectiveDate = null;
+                                final account = accounts.firstWhere(
+                                  (item) => item['id'] == value,
+                                );
+                                final supportsMultiple =
+                                    account['multiCurrency'] == 1 ||
+                                    account['multiCurrency'] == true;
+                                if (!supportsMultiple) {
+                                  selectedCurrency =
+                                      account['currency'] as String? ?? 'PEN';
+                                }
+                                if (!isCreditCard()) {
+                                  isInstallmentPurchase = false;
+                                }
+                                updateInstallmentEstimate();
+                              });
+                              if (isReimbursement) {
+                                prefillReimbursementAmount();
+                              }
+                            },
                           ),
+                          const SizedBox(height: 10),
+                          if (!transferMode)
+                            DropdownButtonFormField<String>(
+                              initialValue: selectedMethod,
+                              isExpanded: true,
+                              decoration: const InputDecoration(
+                                labelText: 'Medio de pago',
+                                helperText:
+                                    'Configúralos en Ajustes > Categorías y tipos',
+                                prefixIcon: Icon(Icons.payments_outlined),
+                              ),
+                              items: transactionMethods
+                                  .where(
+                                    (method) =>
+                                        (method['appliesTo'] == selectedType ||
+                                            method['appliesTo'] == 'BOTH') &&
+                                        method['name'] !=
+                                            'Transferencia entre mis cuentas' &&
+                                        (!isSubscriptionPayment ||
+                                            method['name'] !=
+                                                'Transferencia entre mis cuentas'),
+                                  )
+                                  .map(
+                                    (method) => DropdownMenuItem<String>(
+                                      value: method['name'] as String,
+                                      child: Text(method['name'] as String),
+                                    ),
+                                  )
+                                  .toList(),
+                              onChanged: (value) => setM(() {
+                                selectedMethod = value ?? selectedMethod;
+                                if (selectedMethod !=
+                                    'Transferencia entre mis cuentas') {
+                                  transferAccountId = null;
+                                }
+                              }),
+                            ),
+                          if (selectedMethod ==
+                              'Transferencia entre mis cuentas') ...[
+                            const SizedBox(height: 10),
+                            DropdownButtonFormField<int>(
+                              initialValue: transferAccountId,
+                              decoration: const InputDecoration(
+                                labelText: 'Cuenta de destino',
+                                prefixIcon: Icon(
+                                  Icons.account_balance_outlined,
+                                ),
+                              ),
+                              items: accounts
+                                  .where(
+                                    (account) => account['id'] != selectedAcc,
+                                  )
+                                  .map(
+                                    (account) => DropdownMenuItem<int>(
+                                      value: account['id'] as int,
+                                      child: Text(account['name'] as String),
+                                    ),
+                                  )
+                                  .toList(),
+                              onChanged: (value) => setM(() {
+                                transferAccountId = value;
+                                if (selectedCurrency == accountCurrency) {
+                                  exchangeRateCtrl.clear();
+                                  exchangeRateSource = 'MANUAL';
+                                  dailyUsdToPen = null;
+                                  dailyRateDate = null;
+                                  dailyRateProvider = null;
+                                  dailyRateEffectiveDate = null;
+                                }
+                              }),
+                            ),
+                          ],
                         ],
                         if (showsExchangeRate && showAdvancedOptions) ...[
                           const SizedBox(height: 8),
@@ -8388,6 +8860,7 @@ class _MainScreenState extends State<MainScreen> {
                         const SizedBox(height: 10),
 
                         if (showAdvancedOptions &&
+                            !transferMode &&
                             isExpense &&
                             isCreditCard() &&
                             !isEditing) ...[
@@ -8482,7 +8955,10 @@ class _MainScreenState extends State<MainScreen> {
                           const SizedBox(height: 8),
                         ],
 
-                        if (showAdvancedOptions && isExpense && !isEditing) ...[
+                        if (showAdvancedOptions &&
+                            !transferMode &&
+                            isExpense &&
+                            !isEditing) ...[
                           TextField(
                             controller: storeCtrl,
                             decoration: const InputDecoration(
@@ -8533,7 +9009,7 @@ class _MainScreenState extends State<MainScreen> {
                             ],
                           ),
                           const SizedBox(height: 10),
-                        ] else if (showAdvancedOptions) ...[
+                        ] else if (showAdvancedOptions && !transferMode) ...[
                           TextField(
                             controller: storeCtrl,
                             decoration: const InputDecoration(
@@ -8597,7 +9073,7 @@ class _MainScreenState extends State<MainScreen> {
                           ),
                         const SizedBox(height: 8),
 
-                        if (showAdvancedOptions)
+                        if (showAdvancedOptions && !transferMode)
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: Text(
@@ -8645,7 +9121,10 @@ class _MainScreenState extends State<MainScreen> {
                               });
                             },
                           ),
-                        if (showAdvancedOptions && isHome && isExpense)
+                        if (showAdvancedOptions &&
+                            !transferMode &&
+                            isHome &&
+                            isExpense)
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const Text(
@@ -8664,7 +9143,9 @@ class _MainScreenState extends State<MainScreen> {
                             onChanged: (value) =>
                                 setM(() => isHouseholdShared = value),
                           ),
-                        if (showAdvancedOptions && isExpense) ...[
+                        if (showAdvancedOptions &&
+                            !transferMode &&
+                            isExpense) ...[
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const Text(
@@ -8744,7 +9225,7 @@ class _MainScreenState extends State<MainScreen> {
                             ),
                           ],
                         ],
-                        if (showAdvancedOptions && isHome) ...[
+                        if (showAdvancedOptions && !transferMode && isHome) ...[
                           const SizedBox(height: 8),
                           DropdownButtonFormField<String>(
                             value: selectedMemberId,
@@ -8862,7 +9343,9 @@ class _MainScreenState extends State<MainScreen> {
                           ],
                         ],
 
-                        if (showAdvancedOptions && isExpense) ...[
+                        if (showAdvancedOptions &&
+                            !transferMode &&
+                            isExpense) ...[
                           const Divider(height: 28),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -9856,7 +10339,7 @@ class _MainScreenState extends State<MainScreen> {
                                       accountId: selectedAcc,
                                       categoryId: null,
                                       accountName: account['name'] as String,
-                                      categoryName: 'Abono de tarjeta',
+                                      categoryName: 'Pago de tarjeta',
                                       amount: installmentAmount,
                                       type: 'INCOME',
                                       date: purchaseDate,
@@ -9873,6 +10356,7 @@ class _MainScreenState extends State<MainScreen> {
                                       exchangeRateProvider: savedRateProvider,
                                       exchangeRateDate: savedRateDate,
                                       installmentPlanId: planId,
+                                      transactionMethod: 'Pago de tarjeta',
                                     );
                                   }
                                 }
@@ -11969,6 +12453,14 @@ class _MainScreenState extends State<MainScreen> {
                         ButtonSegment(
                           value: 'EXPENSE',
                           label: Text('- Gastos'),
+                        ),
+                        ButtonSegment(
+                          value: 'TRANSFER',
+                          label: Text('Transferencias'),
+                        ),
+                        ButtonSegment(
+                          value: 'CARD_PAYMENT',
+                          label: Text('Pagos de tarjeta'),
                         ),
                         ButtonSegment(
                           value: 'REIMBURSEMENT',

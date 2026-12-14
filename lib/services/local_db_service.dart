@@ -118,7 +118,7 @@ class LocalDbService {
 
     return await openDatabase(
       path,
-      version: 30,
+      version: 32,
       onCreate: (db, version) async {
         // 1. Cuentas
         await db.execute('''
@@ -510,9 +510,6 @@ class LocalDbService {
               'ALTER TABLE transactions ADD COLUMN installmentPrincipalRemaining REAL',
             );
           }
-          await db.execute(
-            'UPDATE transactions SET isHouseholdShared = 1 WHERE isHousehold = 1',
-          );
         }
         if (oldVersion < 29) {
           if (!await _hasColumn(db, 'accounts', 'isPreferredForTransactions')) {
@@ -544,6 +541,40 @@ class LocalDbService {
         if (oldVersion < 30 &&
             !await _hasColumn(db, 'categories', 'iconEmoji')) {
           await db.execute('ALTER TABLE categories ADD COLUMN iconEmoji TEXT');
+        }
+        if (oldVersion < 31) {
+          await db.execute(
+            'UPDATE transactions SET isHouseholdShared = 0 '
+            'WHERE isHousehold = 1 AND type = ? AND isHouseholdShared = 1 '
+            'AND NOT EXISTS ('
+            'SELECT 1 FROM household_expense_shares '
+            'WHERE household_expense_shares.transactionId = transactions.id'
+            ')',
+            ['EXPENSE'],
+          );
+        }
+        if (oldVersion < 32) {
+          await db.rawInsert(
+            "INSERT OR IGNORE INTO transaction_methods (name, appliesTo, isPreferred) "
+            "VALUES (?, ?, 0)",
+            ['Pago de tarjeta', 'BOTH'],
+          );
+          await db.execute(
+            "UPDATE transactions SET category = 'Pago de tarjeta', "
+            "transactionMethod = 'Pago de tarjeta' "
+            "WHERE category = 'Abono de tarjeta'",
+          );
+          await db.execute(
+            "UPDATE transactions SET category = 'Pago de tarjeta', "
+            "transactionMethod = 'Pago de tarjeta' "
+            "WHERE category = 'Transferencias' "
+            "AND transactionMethod = 'Transferencia entre mis cuentas' "
+            "AND EXISTS ("
+            "SELECT 1 FROM transactions linked "
+            "WHERE linked.transferId = transactions.transferId "
+            "AND linked.category = 'Pago de tarjeta'"
+            ")",
+          );
         }
       },
     );
@@ -651,6 +682,7 @@ class LocalDbService {
       ('Efectivo', 'BOTH'),
       ('Retiro', 'EXPENSE'),
       ('Transferencia entre mis cuentas', 'BOTH'),
+      ('Pago de tarjeta', 'BOTH'),
       ('Yape / Plin', 'BOTH'),
       ('Depósito', 'INCOME'),
       ('Transferencia recibida', 'INCOME'),
@@ -1245,6 +1277,177 @@ class LocalDbService {
     });
   }
 
+  static Future<int> recordSelfDebtPayment({
+    required int debtId,
+    required int destinationAccountId,
+    required int? sourceAccountId,
+    required double amount,
+    required String date,
+    required String memberId,
+    required String paidBy,
+  }) async {
+    if (!amount.isFinite || amount <= 0) {
+      throw ArgumentError('El monto del abono debe ser mayor que cero.');
+    }
+    if (sourceAccountId == destinationAccountId) {
+      throw ArgumentError(
+        'La cuenta de origen y la cuenta a reponer deben ser distintas.',
+      );
+    }
+
+    final client = await db;
+    final transferId = sourceAccountId == null ? null : _newStableId();
+    return client.transaction((txn) async {
+      final debtRows = await txn.query(
+        'personal_debts',
+        where: 'id = ?',
+        whereArgs: [debtId],
+        limit: 1,
+      );
+      if (debtRows.isEmpty) throw StateError('No existe la deuda $debtId.');
+      final debt = debtRows.first;
+      if (debt['direction'] != 'TO_SELF') {
+        throw StateError(
+          'La deuda no corresponde a reponer una cuenta propia.',
+        );
+      }
+      if (debt['accountId'] != destinationAccountId) {
+        throw StateError('La cuenta destino no corresponde a esta deuda.');
+      }
+
+      final total = (debt['amount'] as num).toDouble();
+      final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+      if (amount > total - paid + 0.005) {
+        throw ArgumentError('El abono supera el saldo pendiente.');
+      }
+
+      final currency = debt['currency'] as String? ?? 'PEN';
+      final destinationRows = await txn.query(
+        'accounts',
+        where: 'id = ?',
+        whereArgs: [destinationAccountId],
+        limit: 1,
+      );
+      if (destinationRows.isEmpty) {
+        throw StateError('No existe la cuenta a reponer.');
+      }
+      final destination = destinationRows.first;
+      final destinationCurrency = destination['currency'] as String? ?? 'PEN';
+      if (destinationCurrency != currency) {
+        throw ArgumentError(
+          'La cuenta a reponer debe usar la moneda de la deuda.',
+        );
+      }
+
+      if (sourceAccountId == null) {
+        await txn.insert('transactions', {
+          'accountId': destinationAccountId,
+          'category': 'Reposición de cuenta',
+          'account': destination['name'],
+          'amount': amount,
+          'type': 'INCOME',
+          'date': date,
+          'description': 'Depósito - ${debt['title']}',
+          'paidBy': paidBy,
+          'memberId': memberId,
+          'currency': currency,
+          'isHousehold': 0,
+          'transactionMethod': 'Depósito',
+          'accountAmount': amount,
+          'reimbursementDebtId': debtId,
+          'is_synced': 0,
+        });
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+          [amount, destinationAccountId],
+        );
+      } else {
+        final sourceRows = await txn.query(
+          'accounts',
+          where: 'id = ?',
+          whereArgs: [sourceAccountId],
+          limit: 1,
+        );
+        if (sourceRows.isEmpty) {
+          throw StateError('No existe la cuenta de origen.');
+        }
+        final source = sourceRows.first;
+        final sourceCurrency = source['currency'] as String? ?? 'PEN';
+        if (sourceCurrency != currency) {
+          throw ArgumentError(
+            'La cuenta de origen debe usar la moneda de la deuda.',
+          );
+        }
+        final sourceBalance = (source['balance'] as num? ?? 0).toDouble();
+        if (!_isCreditAccount(source) && sourceBalance - amount < -0.005) {
+          throw ArgumentError(
+            'Saldo insuficiente. La cuenta tiene ${sourceBalance.toStringAsFixed(2)}.',
+          );
+        }
+
+        await txn.insert('transactions', {
+          'accountId': sourceAccountId,
+          'account': source['name'],
+          'category': 'Transferencias',
+          'amount': amount,
+          'type': 'EXPENSE',
+          'date': date,
+          'description': 'Abono a mi cuenta - ${debt['title']}',
+          'paidBy': paidBy,
+          'memberId': memberId,
+          'currency': currency,
+          'transactionMethod': 'Transferencia entre mis cuentas',
+          'transferId': transferId,
+          'transferAccountId': destinationAccountId,
+          'accountAmount': amount,
+          'exchangeRateSource': 'SAME_CURRENCY',
+          'reimbursementDebtId': debtId,
+          'is_synced': 0,
+        });
+        await txn.insert('transactions', {
+          'accountId': destinationAccountId,
+          'account': destination['name'],
+          'category': 'Transferencias',
+          'amount': amount,
+          'type': 'INCOME',
+          'date': date,
+          'description': 'Abono a mi cuenta - ${debt['title']}',
+          'paidBy': paidBy,
+          'memberId': memberId,
+          'currency': currency,
+          'transactionMethod': 'Transferencia entre mis cuentas',
+          'transferId': transferId,
+          'transferAccountId': sourceAccountId,
+          'accountAmount': amount,
+          'exchangeRateSource': 'SAME_CURRENCY',
+          'reimbursementDebtId': debtId,
+          'is_synced': 0,
+        });
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance - ? WHERE id = ?',
+          [amount, sourceAccountId],
+        );
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+          [amount, destinationAccountId],
+        );
+      }
+
+      final newPaid = (paid + amount).clamp(0, total).toDouble();
+      await txn.update(
+        'personal_debts',
+        {
+          'paidAmount': newPaid,
+          'status': newPaid >= total - 0.005 ? 'PAID' : 'OPEN',
+          'is_synced': 0,
+        },
+        where: 'id = ?',
+        whereArgs: [debtId],
+      );
+      return debtId;
+    });
+  }
+
   static Future<int> linkExistingExpenseToSubscription({
     required int transactionId,
     required int subscriptionId,
@@ -1307,6 +1510,36 @@ class LocalDbService {
       );
       if (selected.isEmpty) return 0;
       final transaction = selected.first;
+      final linkedSelfDebtId = transaction['reimbursementDebtId'] as int?;
+      if (linkedSelfDebtId != null) {
+        final debts = await txn.query(
+          'personal_debts',
+          where: 'id = ?',
+          whereArgs: [linkedSelfDebtId],
+          limit: 1,
+        );
+        if (debts.isNotEmpty && debts.first['direction'] == 'TO_SELF') {
+          final debt = debts.first;
+          final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+          final amount =
+              (transaction['accountAmount'] as num? ??
+                      transaction['amount'] as num)
+                  .toDouble();
+          final newPaid = (paid - amount).clamp(0, double.infinity);
+          await txn.update(
+            'personal_debts',
+            {
+              'paidAmount': newPaid,
+              'status': newPaid >= (debt['amount'] as num).toDouble()
+                  ? 'PAID'
+                  : 'OPEN',
+              'is_synced': 0,
+            },
+            where: 'id = ?',
+            whereArgs: [linkedSelfDebtId],
+          );
+        }
+      }
       if (transaction['type'] == 'REIMBURSEMENT') {
         final debtId = transaction['reimbursementDebtId'] as int?;
         if (debtId != null) {
@@ -1963,7 +2196,7 @@ class LocalDbService {
           await txn.insert('transactions', {
             'accountId': sourceAccountId,
             'account': source['name'],
-            'category': 'Transferencias',
+            'category': 'Pago de tarjeta',
             'amount': roundedPayment,
             'type': 'EXPENSE',
             'date': date,
@@ -1972,7 +2205,7 @@ class LocalDbService {
             'memberId': memberId,
             'householdId': householdId,
             'currency': paymentCurrency,
-            'transactionMethod': 'Transferencia entre mis cuentas',
+            'transactionMethod': 'Pago de tarjeta',
             'transferId': transferId,
             'transferAccountId': cardAccountId,
             'accountAmount': roundedSourceAccountAmount,
@@ -1993,7 +2226,7 @@ class LocalDbService {
           await txn.insert('transactions', {
             'accountId': cardAccountId,
             'account': card['name'],
-            'category': 'Abono de tarjeta',
+            'category': 'Pago de tarjeta',
             'amount': roundedPayment,
             'type': 'INCOME',
             'date': date,
@@ -2002,7 +2235,7 @@ class LocalDbService {
             'memberId': memberId,
             'householdId': householdId,
             'currency': paymentCurrency,
-            'transactionMethod': 'Transferencia entre mis cuentas',
+            'transactionMethod': 'Pago de tarjeta',
             'transferId': transferId,
             'transferAccountId': sourceAccountId,
             'accountAmount': roundedCardAccountAmount,
@@ -2030,7 +2263,7 @@ class LocalDbService {
           await txn.insert('transactions', {
             'accountId': cardAccountId,
             'account': card['name'],
-            'category': 'Abono de tarjeta',
+            'category': 'Pago de tarjeta',
             'amount': roundedPayment,
             'type': 'INCOME',
             'date': date,
@@ -2039,6 +2272,7 @@ class LocalDbService {
             'memberId': memberId,
             'householdId': null,
             'currency': paymentCurrency,
+            'transactionMethod': 'Pago de tarjeta',
             'isHousehold': 0,
             'isHouseholdShared': 0,
             'accountAmount': roundedCardAccountAmount,
@@ -2742,9 +2976,22 @@ class LocalDbService {
       conditions.add('isHousehold = 0');
     }
 
-    if (type != null && type.isNotEmpty) {
+    if (type == 'CARD_PAYMENT') {
+      conditions.add(
+        "(transactionMethod = 'Pago de tarjeta' OR category = 'Pago de tarjeta' OR category = 'Abono de tarjeta')",
+      );
+    } else if (type == 'TRANSFER') {
+      conditions.add("(transferId IS NOT NULL OR type = 'TRANSFER')");
+      conditions.add(
+        "(transactionMethod != 'Pago de tarjeta' AND category != 'Pago de tarjeta' AND category != 'Abono de tarjeta')",
+      );
+    } else if (type != null && type.isNotEmpty) {
       conditions.add('type = ?');
       args.add(type);
+      conditions.add('transferId IS NULL');
+      conditions.add(
+        "(transactionMethod != 'Pago de tarjeta' AND category != 'Pago de tarjeta' AND category != 'Abono de tarjeta')",
+      );
     }
     if (accountId != null) {
       conditions.add('accountId = ?');
@@ -3143,11 +3390,7 @@ class LocalDbService {
         'paidBy': t['paidBy'],
         'currency': t['currency'] ?? 'PEN',
         'isHousehold': t['isHousehold'] == true ? 1 : 0,
-        'isHouseholdShared':
-            t['isHouseholdShared'] == true ||
-                (t['isHouseholdShared'] == null && t['isHousehold'] == true)
-            ? 1
-            : 0,
+        'isHouseholdShared': t['isHouseholdShared'] == true ? 1 : 0,
         'is_synced': 1,
       });
     }

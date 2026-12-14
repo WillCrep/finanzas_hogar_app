@@ -38,6 +38,12 @@ Widget buildCategoryIcon(
 
   final name = (category?['name'] as String? ?? '').toLowerCase();
   final icon = switch (name) {
+    final value
+        when value.contains('pago de tarjeta') ||
+            value.contains('abono de tarjeta') =>
+      Icons.credit_card_outlined,
+    final value when value.contains('transferencia') =>
+      Icons.swap_horiz_rounded,
     final value when value.contains('aliment') || value.contains('comida') =>
       Icons.restaurant_outlined,
     final value when value.contains('transport') =>

@@ -47,16 +47,31 @@ class AnimatedTransactionTile extends StatelessWidget {
     final isIncome =
         transaction['type'] == 'INCOME' ||
         transaction['type'] == 'REIMBURSEMENT';
-    final isTransfer = transaction['transferId'] != null;
+    final isCardPayment =
+        transaction['transactionMethod'] == 'Pago de tarjeta' ||
+        transaction['category'] == 'Pago de tarjeta' ||
+        transaction['category'] == 'Abono de tarjeta';
+    final isTransfer = !isCardPayment && transaction['transferId'] != null;
+    final iconCategory = isCardPayment
+        ? {'name': 'Pago de tarjeta'}
+        : isTransfer
+        ? {'name': 'Transferencia entre cuentas'}
+        : categoryDetails ?? {'name': transaction['category']?.toString()};
     final displayAccountCurrency =
         accountCurrency ?? accountCurrencies?[transaction['accountId']];
-    final currency = isTransfer
+    final currency = isTransfer || isCardPayment
         ? displayAccountCurrency ?? transaction['currency'] as String? ?? 'PEN'
         : transaction['currency'] as String? ?? 'PEN';
-    final amount = isTransfer
+    final amount = isTransfer || isCardPayment
         ? transaction['accountAmount'] as num? ?? transaction['amount'] as num
         : transaction['amount'] as num;
-    final color = isIncome ? AppColors.pastelMint : AppColors.pastelCoral;
+    final color = isCardPayment
+        ? AppColors.pastelHoney
+        : isTransfer
+        ? AppColors.pastelLavender
+        : isIncome
+        ? AppColors.pastelMint
+        : AppColors.pastelCoral;
     final isHome =
         transaction['isHousehold'] == true || transaction['isHousehold'] == 1;
     final isHouseholdShared =
@@ -131,7 +146,7 @@ class AnimatedTransactionTile extends StatelessWidget {
                           height: 14,
                           child: Center(
                             child: buildCategoryIcon(
-                              categoryDetails,
+                              iconCategory,
                               size: 12,
                               color: color,
                             ),
@@ -144,6 +159,10 @@ class AnimatedTransactionTile extends StatelessWidget {
                             color: Colors.grey,
                           ),
                         ),
+                        if (isTransfer)
+                          _badge('Transferencia', AppColors.pastelLavender),
+                        if (isCardPayment)
+                          _badge('Pago de tarjeta', AppColors.pastelHoney),
                         if (isHome) _badge('Hogar', AppColors.pastelLavender),
                         if (isHome && isHouseholdShared)
                           _badge('Dividido', AppColors.pastelMint),
@@ -169,6 +188,7 @@ class AnimatedTransactionTile extends StatelessWidget {
                     ),
                   ),
                   if (!isTransfer &&
+                      !isCardPayment &&
                       displayAccountCurrency != null &&
                       currency != displayAccountCurrency &&
                       transaction['accountAmount'] is num)

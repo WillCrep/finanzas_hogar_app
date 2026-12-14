@@ -17,6 +17,7 @@ void main() {
           'memberId': 'a',
           'amount': 100,
           'type': 'EXPENSE',
+          'isHouseholdShared': 1,
         },
         {
           'id': 2,
@@ -24,6 +25,7 @@ void main() {
           'memberId': 'b',
           'amount': 100,
           'type': 'EXPENSE',
+          'isHouseholdShared': 1,
         },
       ],
       shares: [
@@ -63,6 +65,7 @@ void main() {
           'memberId': 'a',
           'amount': 100,
           'type': 'EXPENSE',
+          'isHouseholdShared': 1,
         },
       ],
       shares: [
@@ -127,5 +130,32 @@ void main() {
         'amount': 50.0,
       },
     ]);
+  });
+
+  test('does not infer sharing when the flag is missing or null', () {
+    final debts = HouseholdDebtService.calculateOpenDebts(
+      members: members,
+      expenses: [
+        {
+          'id': 1,
+          'date': '2026-01-10',
+          'memberId': 'a',
+          'amount': 100,
+          'type': 'EXPENSE',
+        },
+        {
+          'id': 2,
+          'date': '2026-01-12',
+          'memberId': 'a',
+          'amount': 100,
+          'type': 'EXPENSE',
+          'isHouseholdShared': null,
+        },
+      ],
+      shares: [],
+      settlements: [],
+    );
+
+    expect(debts, isEmpty);
   });
 }

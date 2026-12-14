@@ -23,7 +23,7 @@ class AccountStatementPdfService {
   }) async {
     final currency = account['currency'] as String? ?? 'PEN';
     final income = transactions
-        .where((tx) => tx['type'] == 'INCOME')
+        .where((tx) => tx['type'] == 'INCOME' && tx['transferId'] == null)
         .fold<double>(
           0,
           (sum, tx) =>
@@ -32,7 +32,7 @@ class AccountStatementPdfService {
                   .toDouble(),
         );
     final expenses = transactions
-        .where((tx) => tx['type'] == 'EXPENSE')
+        .where((tx) => tx['type'] == 'EXPENSE' && tx['transferId'] == null)
         .fold<double>(
           0,
           (sum, tx) =>
@@ -156,6 +156,8 @@ class AccountStatementPdfService {
               data: transactions.map((tx) {
                 final isIncome = tx['type'] == 'INCOME';
                 final isReimbursement = tx['type'] == 'REIMBURSEMENT';
+                final isTransfer =
+                    tx['transferId'] != null || tx['type'] == 'TRANSFER';
                 final detail =
                     (tx['description']?.toString().trim().isNotEmpty == true)
                     ? tx['description'].toString()
@@ -168,7 +170,9 @@ class AccountStatementPdfService {
                     : '${_money(amountInAccount, currency)} (original ${_money(tx['amount'] as num, originalCurrency)})';
                 return [
                   tx['date']?.toString() ?? '',
-                  isReimbursement
+                  isTransfer
+                      ? 'Transferencia'
+                      : isReimbursement
                       ? 'Reembolso'
                       : isIncome
                       ? 'Ingreso'

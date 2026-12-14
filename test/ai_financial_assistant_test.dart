@@ -163,6 +163,22 @@ void main() {
         'amount': 500,
         'category': 'Transferencia',
       },
+      {
+        'accountId': 1,
+        'type': 'EXPENSE',
+        'date': '2026-12-05',
+        'amount': 500,
+        'category': 'Transferencias',
+        'transferId': 'older-transfer',
+      },
+      {
+        'accountId': 2,
+        'type': 'INCOME',
+        'date': '2026-12-05',
+        'amount': 500,
+        'category': 'Transferencias',
+        'transferId': 'older-transfer',
+      },
     ];
 
     test('calculates exact local category totals in requested currency', () {
@@ -333,6 +349,44 @@ void main() {
       );
     },
   );
+
+  test('financial context excludes linked internal transfers', () {
+    final context = AiFinancialAssistantService.buildFinancialContext(
+      transactions: [
+        {
+          'accountId': 1,
+          'type': 'EXPENSE',
+          'date': '2026-12-01',
+          'amount': 100,
+          'category': 'Transferencias',
+          'transferId': 'older-transfer',
+        },
+        {
+          'accountId': 1,
+          'type': 'INCOME',
+          'date': '2026-12-01',
+          'amount': 100,
+          'category': 'Transferencias',
+          'transferId': 'older-transfer',
+        },
+      ],
+      accounts: const [
+        {'id': 1, 'type': 'Cuenta', 'currency': 'PEN', 'balance': 100},
+      ],
+      assets: const [],
+      subscriptions: const [],
+      savingsGoals: const [],
+      debts: const [],
+      scope: 'PERSONAL',
+    );
+    final decoded = jsonDecode(context) as Map<String, dynamic>;
+
+    expect(decoded['recentTransactions'], isEmpty);
+    expect(decoded['allTimeIncomeAndExpensesByCurrency'], isEmpty);
+    expect(decoded['allTimeExpensesByCategory'], isEmpty);
+    expect(decoded['allTimeIncomeByCategory'], isEmpty);
+    expect(decoded['monthlyIncomeAndExpensesLast12Months'], isEmpty);
+  });
 
   test('keeps Unicode context within the UTF-8 request budget', () {
     final context = AiFinancialAssistantService.buildFinancialContext(

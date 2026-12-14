@@ -12,6 +12,11 @@ ni sincroniza datos financieros con la nube.
 Las categorías de ingresos, gastos y bienes, los tipos de cuenta y los medios
 de transacción se administran desde **Configuración > Categorías y tipos**.
 Las cuentas pueden aceptar una sola moneda o movimientos en varias monedas.
+Las transferencias entre cuentas propias son movimientos internos: aparecen en
+el historial y actualizan los saldos, pero no se cuentan como ingreso ni gasto.
+Las transferencias ya registradas con su identificador quedan excluidas de los
+totales y gráficos automáticamente; los pagos de tarjeta mantienen su efecto
+en el saldo adeudado.
 Los movimientos conservan el importe original y guardan su equivalente en la
 moneda de la cuenta. Para USD/PEN se consulta primero la serie del BCRP; si no
 está publicada la cotización de hoy, se usa

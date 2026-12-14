@@ -97,9 +97,10 @@ $context
     final currencies = <String>{
       for (final account in accounts) account['currency'] as String? ?? 'PEN',
       for (final transaction in transactions)
-        accountCurrencyById[transaction['accountId']] ??
-            transaction['currency'] as String? ??
-            'PEN',
+        if (transaction['transferId'] == null)
+          accountCurrencyById[transaction['accountId']] ??
+              transaction['currency'] as String? ??
+              'PEN',
     }.toList()..sort();
     return currencies.take(6).toSet();
   }
@@ -129,8 +130,9 @@ $context
     final rows = transactions
         .where(
           (transaction) =>
-              transaction['type'] == 'INCOME' ||
-              transaction['type'] == 'EXPENSE',
+              transaction['transferId'] == null &&
+              (transaction['type'] == 'INCOME' ||
+                  transaction['type'] == 'EXPENSE'),
         )
         .where((transaction) {
           final currency =
@@ -179,7 +181,14 @@ $context
     final now = DateTime.now();
     for (final transaction in transactions) {
       final type = transaction['type'];
-      if (type != 'INCOME' && type != 'EXPENSE') continue;
+      if (transaction['transactionMethod'] == 'Pago de tarjeta' ||
+          transaction['category'] == 'Pago de tarjeta' ||
+          transaction['category'] == 'Abono de tarjeta' ||
+          transaction['transferId'] != null ||
+          type == 'TRANSFER' ||
+          (type != 'INCOME' && type != 'EXPENSE')) {
+        continue;
+      }
       final date = DateTime.tryParse(transaction['date'] as String? ?? '');
       if (date == null || date.isAfter(now)) continue;
       final currency =

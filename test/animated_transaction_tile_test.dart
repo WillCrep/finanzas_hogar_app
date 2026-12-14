@@ -42,7 +42,7 @@ void main() {
               'accountAmount': 27.03,
               'transferId': 'transfer-1',
               'category': 'Transferencias',
-              'description': 'Transferencia',
+              'description': 'Mover ahorros',
               'date': '2026-12-11',
             },
             accountCurrency: 'USD',
@@ -56,6 +56,37 @@ void main() {
 
     expect(find.textContaining('+\$ 27'), findsOneWidget);
     expect(find.textContaining('+S/ 100'), findsNothing);
+    expect(find.text('Transferencia'), findsOneWidget);
+    expect(find.byIcon(Icons.swap_horiz_rounded), findsOneWidget);
+  });
+
+  testWidgets('shows card payments as their own movement type', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AnimatedTransactionTile(
+            transaction: {
+              'type': 'INCOME',
+              'amount': 300,
+              'accountAmount': 300,
+              'currency': 'PEN',
+              'category': 'Pago de tarjeta',
+              'transactionMethod': 'Pago de tarjeta',
+              'description': 'Pago total de tarjeta',
+              'date': '2026-12-11',
+            },
+            accountCurrency: 'PEN',
+            index: 0,
+            onTap: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Pago de tarjeta'), findsAtLeastNWidgets(1));
+    expect(find.text('Transferencia'), findsNothing);
+    expect(find.byIcon(Icons.credit_card_outlined), findsOneWidget);
   });
 
   testWidgets('distinguishes household expenses from divided expenses', (

@@ -12,6 +12,7 @@ class AccountDetailScreen extends StatefulWidget {
   final List<Map<String, dynamic>> transactions;
   final List<Map<String, dynamic>> categories;
   final void Function(Map<String, dynamic>)? onTransactionTap;
+  final VoidCallback? onRegisterCardPayment;
 
   const AccountDetailScreen({
     super.key,
@@ -19,6 +20,7 @@ class AccountDetailScreen extends StatefulWidget {
     required this.transactions,
     required this.categories,
     this.onTransactionTap,
+    this.onRegisterCardPayment,
   });
 
   @override
@@ -292,13 +294,27 @@ class _AccountDetailScreenState extends State<AccountDetailScreen> {
       (tx) => (tx['date'] as String? ?? '').startsWith(monthPrefix),
     );
     final income = monthly
-        .where((tx) => tx['type'] == 'INCOME')
+        .where(
+          (tx) =>
+              tx['type'] == 'INCOME' &&
+              tx['transferId'] == null &&
+              tx['transactionMethod'] != 'Pago de tarjeta' &&
+              tx['category'] != 'Pago de tarjeta' &&
+              tx['category'] != 'Abono de tarjeta',
+        )
         .fold<double>(
           0,
           (sum, tx) => sum + _amountInAccountCurrency(tx).toDouble(),
         );
     final expense = monthly
-        .where((tx) => tx['type'] == 'EXPENSE')
+        .where(
+          (tx) =>
+              tx['type'] == 'EXPENSE' &&
+              tx['transferId'] == null &&
+              tx['transactionMethod'] != 'Pago de tarjeta' &&
+              tx['category'] != 'Pago de tarjeta' &&
+              tx['category'] != 'Abono de tarjeta',
+        )
         .fold<double>(
           0,
           (sum, tx) => sum + _amountInAccountCurrency(tx).toDouble(),
@@ -378,6 +394,16 @@ class _AccountDetailScreenState extends State<AccountDetailScreen> {
             ),
           ),
           if (_isCreditCard) ...[
+            const SizedBox(height: 16),
+            if (widget.onRegisterCardPayment != null)
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: widget.onRegisterCardPayment,
+                  icon: const Icon(Icons.payments_outlined),
+                  label: const Text('Registrar pago de tarjeta'),
+                ),
+              ),
             const SizedBox(height: 16),
             Row(
               children: [

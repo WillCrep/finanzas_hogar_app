@@ -17,9 +17,7 @@ class HouseholdDebtService {
 
     for (final expense in expenses) {
       final isHouseholdShared = expense['isHouseholdShared'];
-      if (isHouseholdShared != null &&
-          isHouseholdShared != true &&
-          isHouseholdShared != 1) {
+      if (isHouseholdShared != true && isHouseholdShared != 1) {
         continue;
       }
       (expensesByPeriod[periodFor(expense)] ??= []).add(expense);

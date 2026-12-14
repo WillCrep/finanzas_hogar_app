@@ -163,7 +163,14 @@ class AiChartData {
 
     for (final transaction in transactions) {
       final type = transaction['type'];
-      if (type != 'INCOME' && type != 'EXPENSE') continue;
+      if (transaction['transactionMethod'] == 'Pago de tarjeta' ||
+          transaction['category'] == 'Pago de tarjeta' ||
+          transaction['category'] == 'Abono de tarjeta' ||
+          transaction['transferId'] != null ||
+          type == 'TRANSFER' ||
+          (type != 'INCOME' && type != 'EXPENSE')) {
+        continue;
+      }
       final currency =
           currenciesByAccount[transaction['accountId']] ??
           transaction['currency'] as String? ??

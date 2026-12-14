@@ -80,7 +80,22 @@ class _TransactionHistoryScreenState extends State<TransactionHistoryScreen> {
           ].whereType<String>().any(
             (value) => value.toLowerCase().contains(query),
           );
-      final matchesType = _type.isEmpty || transaction['type'] == _type;
+      final isCardPayment =
+          transaction['transactionMethod'] == 'Pago de tarjeta' ||
+          transaction['category'] == 'Pago de tarjeta' ||
+          transaction['category'] == 'Abono de tarjeta';
+      final isTransfer =
+          !isCardPayment &&
+          (transaction['transferId'] != null ||
+              transaction['type'] == 'TRANSFER');
+      final matchesType = switch (_type) {
+        '' => true,
+        'CARD_PAYMENT' => isCardPayment,
+        'TRANSFER' => isTransfer,
+        'EXPENSE' => !isTransfer && transaction['type'] == 'EXPENSE',
+        'INCOME' => !isTransfer && transaction['type'] == 'INCOME',
+        _ => transaction['type'] == _type,
+      };
       final matchesAccount = _accountId == null || accountId == _accountId;
       final matchesCategory =
           _categoryId == null ||
@@ -143,6 +158,14 @@ class _TransactionHistoryScreenState extends State<TransactionHistoryScreen> {
                     DropdownMenuItem(value: '', child: Text('Todos')),
                     DropdownMenuItem(value: 'EXPENSE', child: Text('Gastos')),
                     DropdownMenuItem(value: 'INCOME', child: Text('Ingresos')),
+                    DropdownMenuItem(
+                      value: 'TRANSFER',
+                      child: Text('Transferencias'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'CARD_PAYMENT',
+                      child: Text('Pagos de tarjeta'),
+                    ),
                     DropdownMenuItem(
                       value: 'REIMBURSEMENT',
                       child: Text('Reembolsos'),

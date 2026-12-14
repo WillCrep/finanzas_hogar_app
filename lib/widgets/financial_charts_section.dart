@@ -10,11 +10,17 @@ import '../theme/app_theme.dart';
 class FinancialChartsSection extends StatefulWidget {
   final List<Map<String, dynamic>> transactions;
   final List<Map<String, dynamic>> accounts;
+  final String? selectedCurrency;
+  final ValueChanged<String>? onCurrencyChanged;
+  final bool showCurrencySelector;
 
   const FinancialChartsSection({
     super.key,
     required this.transactions,
     required this.accounts,
+    this.selectedCurrency,
+    this.onCurrencyChanged,
+    this.showCurrencySelector = true,
   });
 
   @override
@@ -63,12 +69,13 @@ class _FinancialChartsSectionState extends State<FinancialChartsSection> {
       transactions: widget.transactions,
       accounts: widget.accounts,
     ).toList()..sort();
-    final currency = currencies.contains(_currency)
-        ? _currency!
+    final preferredCurrency = widget.selectedCurrency ?? _currency;
+    final currency = currencies.contains(preferredCurrency)
+        ? preferredCurrency!
         : currencies.contains('PEN')
         ? 'PEN'
         : currencies.firstOrNull ?? 'PEN';
-    if (_currency != currency) _currency = currency;
+    _currency = currency;
 
     final now = DateTime.now();
     final months = List.generate(
@@ -102,7 +109,7 @@ class _FinancialChartsSectionState extends State<FinancialChartsSection> {
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
               ),
             ),
-            if (currencies.length > 1)
+            if (widget.showCurrencySelector && currencies.length > 1)
               DropdownButton<String>(
                 value: currency,
                 underline: const SizedBox.shrink(),
@@ -112,9 +119,13 @@ class _FinancialChartsSectionState extends State<FinancialChartsSection> {
                           DropdownMenuItem(value: value, child: Text(value)),
                     )
                     .toList(),
-                onChanged: (value) => setState(() => _currency = value),
+                onChanged: (value) {
+                  if (value == null) return;
+                  setState(() => _currency = value);
+                  widget.onCurrencyChanged?.call(value);
+                },
               )
-            else
+            else if (widget.showCurrencySelector)
               Text(
                 currency,
                 style: TextStyle(
