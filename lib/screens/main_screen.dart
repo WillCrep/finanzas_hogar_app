@@ -10,6 +10,7 @@ import '../services/api_service.dart';
 import '../services/ai_financial_assistant_service.dart';
 import '../services/voice_transaction_service.dart';
 import '../services/local_db_service.dart';
+import '../services/finance_sync_service.dart';
 import '../services/financial_summary_service.dart';
 import '../services/automatic_payment_schedule.dart';
 import '../services/card_payment_schedule.dart';
@@ -90,6 +91,7 @@ class _MainScreenState extends State<MainScreen> {
   List<Map<String, dynamic>> householdDebts = [];
   Map<String, dynamic>? settlement;
   Map<String, dynamic>? localHouseholdProfile;
+  bool _isSyncingCloud = false;
   final Set<int> _openingSubscriptionPayments = {};
 
   // Controladores de búsqueda y filtros locales
@@ -6495,108 +6497,288 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
-  void _showSettingsScreen() {
+  Future<void> _showSettingsScreen() async {
+    final profile =
+        localHouseholdProfile ??
+        await LocalDbService.getLocalHouseholdProfile();
+    final linkedCloudHouseholdId =
+        await LocalDbService.getLinkedCloudHouseholdId(profile['id'] as String);
+    if (!mounted) return;
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (settingsContext) => Scaffold(
-          appBar: AppBar(title: const Text('Configuración')),
-          body: Column(
-            children: [
-              ListTile(
-                leading: const Icon(Icons.people_alt_outlined),
-                title: const Text('Perfil local y hogar'),
-                subtitle: Text(
-                  localHouseholdProfile?['name'] as String? ??
-                      'Configura tu hogar',
+        builder: (settingsContext) => StatefulBuilder(
+          builder: (settingsContext, setSettingsState) => Scaffold(
+            appBar: AppBar(title: const Text('Configuración')),
+            body: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.cloud_outlined),
+                  title: Text(
+                    linkedCloudHouseholdId == null
+                        ? 'Vincular hogar en la nube'
+                        : 'Hogar cloud vinculado',
+                  ),
+                  subtitle: Text(
+                    linkedCloudHouseholdId == null
+                        ? 'Vincular no sube ni reemplaza datos.'
+                        : 'ID del hogar: $linkedCloudHouseholdId',
+                  ),
+                  trailing: linkedCloudHouseholdId == null
+                      ? const Icon(Icons.chevron_right)
+                      : const Icon(Icons.check_circle_outline),
+                  onTap: linkedCloudHouseholdId == null
+                      ? () => _linkHouseholdToCloud(settingsContext, profile)
+                      : null,
                 ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: _showLocalHouseholdProfile,
-              ),
-              ListTile(
-                leading: const Icon(
-                  Icons.description_outlined,
-                  color: AppColors.pastelSky,
+                ListTile(
+                  leading: _isSyncingCloud
+                      ? const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.cloud_sync_outlined),
+                  title: const Text('Sincronizar ahora'),
+                  subtitle: Text(
+                    linkedCloudHouseholdId == null
+                        ? 'Vincula primero tu hogar cloud.'
+                        : 'Manual y opcional; la app sigue funcionando offline.',
+                  ),
+                  enabled: linkedCloudHouseholdId != null && !_isSyncingCloud,
+                  onTap: linkedCloudHouseholdId == null
+                      ? null
+                      : () => _syncCloudHousehold(
+                          settingsContext,
+                          setSettingsState,
+                          profile['id'] as String,
+                        ),
                 ),
-                title: const Text('Exportar logs'),
-                subtitle: const Text(
-                  'Consulta y exporta los registros técnicos de la app',
+                const Divider(height: 8),
+                ListTile(
+                  leading: const Icon(Icons.people_alt_outlined),
+                  title: const Text('Perfil local y hogar'),
+                  subtitle: Text(
+                    localHouseholdProfile?['name'] as String? ??
+                        'Configura tu hogar',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _showLocalHouseholdProfile,
                 ),
-                onTap: _showExportLogModal,
-              ),
-              ListTile(
-                leading: const Icon(
-                  Icons.backup_outlined,
-                  color: AppColors.pastelMint,
+                ListTile(
+                  leading: const Icon(
+                    Icons.description_outlined,
+                    color: AppColors.pastelSky,
+                  ),
+                  title: const Text('Exportar logs'),
+                  subtitle: const Text(
+                    'Consulta y exporta los registros técnicos de la app',
+                  ),
+                  onTap: _showExportLogModal,
                 ),
-                title: const Text('Exportar base de datos'),
-                subtitle: const Text(
-                  'Guarda una copia de tus cuentas y movimientos',
+                ListTile(
+                  leading: const Icon(
+                    Icons.backup_outlined,
+                    color: AppColors.pastelMint,
+                  ),
+                  title: const Text('Exportar base de datos'),
+                  subtitle: const Text(
+                    'Guarda una copia de tus cuentas y movimientos',
+                  ),
+                  onTap: () => _exportDatabase(settingsContext),
                 ),
-                onTap: () => _exportDatabase(settingsContext),
-              ),
-              ListTile(
-                leading: const Icon(
-                  Icons.restore_outlined,
-                  color: AppColors.pastelHoney,
+                ListTile(
+                  leading: const Icon(
+                    Icons.restore_outlined,
+                    color: AppColors.pastelHoney,
+                  ),
+                  title: const Text('Cargar base de datos'),
+                  subtitle: const Text(
+                    'Reemplaza los datos locales con una copia exportada',
+                  ),
+                  onTap: () => _importDatabase(settingsContext),
                 ),
-                title: const Text('Cargar base de datos'),
-                subtitle: const Text(
-                  'Reemplaza los datos locales con una copia exportada',
+                ListTile(
+                  leading: Icon(
+                    widget.isDarkMode
+                        ? Icons.light_mode_outlined
+                        : Icons.dark_mode_outlined,
+                  ),
+                  title: const Text('Tema de la aplicación'),
+                  subtitle: Text(
+                    widget.isDarkMode ? 'Modo oscuro' : 'Modo claro',
+                  ),
+                  onTap: widget.onToggleTheme,
                 ),
-                onTap: () => _importDatabase(settingsContext),
-              ),
-              ListTile(
-                leading: Icon(
-                  widget.isDarkMode
-                      ? Icons.light_mode_outlined
-                      : Icons.dark_mode_outlined,
-                ),
-                title: const Text('Tema de la aplicación'),
-                subtitle: Text(
-                  widget.isDarkMode ? 'Modo oscuro' : 'Modo claro',
-                ),
-                onTap: widget.onToggleTheme,
-              ),
-              ListTile(
-                leading: const Icon(Icons.category_outlined),
-                title: const Text('Categorías y tipos'),
-                subtitle: const Text('Ingresos, gastos, patrimonio y cuentas'),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => Navigator.of(settingsContext).push(
-                  MaterialPageRoute(
-                    builder: (_) => Scaffold(
-                      appBar: AppBar(
-                        title: const Text('Categorías y tipos'),
-                        actions: [
-                          IconButton(
-                            tooltip: 'Agregar categoría',
-                            onPressed: _showCatDialog,
-                            icon: const Icon(Icons.add),
-                          ),
-                        ],
+                ListTile(
+                  leading: const Icon(Icons.category_outlined),
+                  title: const Text('Categorías y tipos'),
+                  subtitle: const Text(
+                    'Ingresos, gastos, patrimonio y cuentas',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(settingsContext).push(
+                    MaterialPageRoute(
+                      builder: (_) => Scaffold(
+                        appBar: AppBar(
+                          title: const Text('Categorías y tipos'),
+                          actions: [
+                            IconButton(
+                              tooltip: 'Agregar categoría',
+                              onPressed: _showCatDialog,
+                              icon: const Icon(Icons.add),
+                            ),
+                          ],
+                        ),
+                        body: _buildCategoriesTab(false),
                       ),
-                      body: _buildCategoriesTab(false),
                     ),
                   ),
                 ),
-              ),
-              const Divider(height: 8),
-              ListTile(
-                leading: const Icon(
-                  Icons.logout_outlined,
-                  color: AppColors.pastelCoral,
+                const Divider(height: 8),
+                ListTile(
+                  leading: const Icon(
+                    Icons.logout_outlined,
+                    color: AppColors.pastelCoral,
+                  ),
+                  title: const Text('Cerrar sesión'),
+                  onTap: () {
+                    Navigator.pop(settingsContext);
+                    widget.onLogout();
+                  },
                 ),
-                title: const Text('Cerrar sesión'),
-                onTap: () {
-                  Navigator.pop(settingsContext);
-                  widget.onLogout();
-                },
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
     );
+  }
+
+  Future<void> _linkHouseholdToCloud(
+    BuildContext settingsContext,
+    Map<String, dynamic> profile,
+  ) async {
+    try {
+      final households = await FinanceSyncService.listCloudHouseholds();
+      if (!mounted || !settingsContext.mounted) return;
+      if (households.isEmpty) {
+        ScaffoldMessenger.of(settingsContext).showSnackBar(
+          const SnackBar(
+            content: Text('Tu usuario no tiene hogares cloud disponibles.'),
+          ),
+        );
+        return;
+      }
+      final cloudHouseholdId = await showModalBottomSheet<int>(
+        context: settingsContext,
+        showDragHandle: true,
+        builder: (sheetContext) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              const ListTile(
+                title: Text('Selecciona el hogar cloud'),
+                subtitle: Text('El vínculo no mezcla datos automáticamente.'),
+              ),
+              ...households.map(
+                (household) => ListTile(
+                  title: Text(household['name'] as String),
+                  subtitle: Text('Rol: ${household['role']}'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.pop(
+                    sheetContext,
+                    household['householdId'] as int,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (cloudHouseholdId == null || !mounted || !settingsContext.mounted) {
+        return;
+      }
+      final selectedHousehold = households.firstWhere(
+        (household) => household['householdId'] == cloudHouseholdId,
+      );
+      final confirmed = await showDialog<bool>(
+        context: settingsContext,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Confirmar vínculo'),
+          content: Text(
+            'Vincular "${profile['name']}" con '
+            '"${selectedHousehold['name']}". Esto solo configura la relación; '
+            'los cambios se transferirán únicamente al pulsar “Sincronizar ahora”. '
+            'Los datos locales no se reemplazarán.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Vincular'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      final cloudUserId = await ApiService.getAuthenticatedUserId();
+      await LocalDbService.linkLocalHouseholdToCloud(
+        localHouseholdId: profile['id'] as String,
+        cloudHouseholdId: cloudHouseholdId,
+        cloudUserId: cloudUserId,
+      );
+      if (!mounted || !settingsContext.mounted) return;
+      Navigator.pop(settingsContext);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Hogar vinculado. La sincronización sigue siendo manual.',
+          ),
+        ),
+      );
+      await _showSettingsScreen();
+    } catch (error) {
+      if (!mounted || !settingsContext.mounted) return;
+      ScaffoldMessenger.of(settingsContext).showSnackBar(
+        SnackBar(content: Text('No se pudo vincular el hogar: $error')),
+      );
+    }
+  }
+
+  Future<void> _syncCloudHousehold(
+    BuildContext settingsContext,
+    StateSetter setSettingsState,
+    String localHouseholdId,
+  ) async {
+    setState(() => _isSyncingCloud = true);
+    setSettingsState(() {});
+    try {
+      final report = await FinanceSyncService.synchronize(
+        localHouseholdId: localHouseholdId,
+      );
+      if (!mounted || !settingsContext.mounted) return;
+      await loadLocalData();
+      if (!mounted || !settingsContext.mounted) return;
+      ScaffoldMessenger.of(settingsContext).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Sincronización completa: ${report.uploaded} enviados, '
+            '${report.downloaded} recibidos.',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted || !settingsContext.mounted) return;
+      ScaffoldMessenger.of(settingsContext).showSnackBar(
+        SnackBar(content: Text('Sincronización pendiente: $error')),
+      );
+    } finally {
+      if (mounted) setState(() => _isSyncingCloud = false);
+      if (settingsContext.mounted) setSettingsState(() {});
+    }
   }
 
   Future<void> _exportDatabase(BuildContext settingsContext) async {
@@ -6609,12 +6791,12 @@ class _MainScreenState extends State<MainScreen> {
             'finanzas_hogar_${DateFormat('yyyyMMdd_HHmm').format(DateTime.now())}.db',
         bytes: bytes,
       );
-      if (!mounted || savedPath == null) return;
+      if (!mounted || !settingsContext.mounted || savedPath == null) return;
       ScaffoldMessenger.of(settingsContext).showSnackBar(
         const SnackBar(content: Text('Base de datos exportada correctamente.')),
       );
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || !settingsContext.mounted) return;
       ScaffoldMessenger.of(settingsContext).showSnackBar(
         SnackBar(content: Text('No se pudo exportar la base de datos: $error')),
       );
@@ -6628,7 +6810,7 @@ class _MainScreenState extends State<MainScreen> {
       withData: true,
     );
     if (selected == null || selected.files.single.bytes == null) return;
-    if (!mounted) return;
+    if (!mounted || !settingsContext.mounted) return;
     final confirmed = await showDialog<bool>(
       context: settingsContext,
       builder: (dialogContext) => AlertDialog(
@@ -6648,16 +6830,16 @@ class _MainScreenState extends State<MainScreen> {
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted || !settingsContext.mounted) return;
     try {
       await LocalDbService.importDatabaseBytes(selected.files.single.bytes!);
       await loadLocalData();
-      if (!mounted) return;
+      if (!mounted || !settingsContext.mounted) return;
       ScaffoldMessenger.of(settingsContext).showSnackBar(
         const SnackBar(content: Text('Base de datos cargada correctamente.')),
       );
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || !settingsContext.mounted) return;
       ScaffoldMessenger.of(settingsContext).showSnackBar(
         SnackBar(content: Text('No se pudo cargar la base de datos: $error')),
       );

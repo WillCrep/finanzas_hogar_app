@@ -57,6 +57,32 @@ class ApiService {
     return prefs.getString(_accessTokenKey);
   }
 
+  static Future<String> getAuthenticatedUserId() async {
+    final token = await getToken();
+    if (token == null) {
+      throw const ApiServiceException('Inicia sesión para continuar.');
+    }
+    final parts = token.split('.');
+    if (parts.length != 3) {
+      throw const ApiServiceException('La sesión guardada no es válida.');
+    }
+    try {
+      final payload = jsonDecode(
+        utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))),
+      );
+      final subject = payload is Map<String, dynamic> ? payload['sub'] : null;
+      final userId = subject?.toString();
+      if (userId == null || !RegExp(r'^[1-9]\d*$').hasMatch(userId)) {
+        throw const ApiServiceException(
+          'La sesión no contiene un usuario válido.',
+        );
+      }
+      return userId;
+    } on FormatException {
+      throw const ApiServiceException('La sesión guardada no es válida.');
+    }
+  }
+
   static Future<String?> getRefreshToken() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getString(_refreshTokenKey);
@@ -145,6 +171,54 @@ class ApiService {
   static Future<Map<String, String>> _getHeaders() async => {
     'Content-Type': 'application/json',
   };
+
+  static Future<Map<String, dynamic>> requestJson({
+    required String method,
+    required String path,
+    Map<String, String>? queryParameters,
+    Map<String, dynamic>? body,
+  }) async {
+    final normalizedPath = path.startsWith('/') ? path.substring(1) : path;
+    final uri = Uri.parse(
+      '$baseUrl/$normalizedPath',
+    ).replace(queryParameters: queryParameters);
+    final encodedBody = body == null ? null : jsonEncode(body);
+    final request = http.Request(method, uri)
+      ..headers.addAll(await _getHeaders())
+      ..followRedirects = false;
+    if (encodedBody != null) request.body = encodedBody;
+
+    final response = await http.Response.fromStream(
+      await _httpClient.send(request).timeout(const Duration(seconds: 40)),
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      var message = 'La solicitud al servicio falló.';
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map<String, dynamic> && decoded['error'] is String) {
+          message = decoded['error'] as String;
+        }
+      } on FormatException {
+        if (response.body.trim().isNotEmpty) {
+          message = response.body.trim().substring(
+            0,
+            response.body.trim().length.clamp(0, 240),
+          );
+        }
+      }
+      throw ApiServiceException(message, statusCode: response.statusCode);
+    }
+    if (response.statusCode == 204 || response.body.isEmpty) {
+      return <String, dynamic>{};
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! Map<String, dynamic>) {
+      throw const ApiServiceException(
+        'El servicio devolvió una respuesta con formato inválido.',
+      );
+    }
+    return decoded;
+  }
 
   // =========================================================================
   // CLIENTE HTTP COMÚN PARA LAS PETICIONES DE LA API
@@ -720,6 +794,9 @@ class _AuthenticatedClient extends http.BaseClient {
       }.contains(path);
     }
     return path.startsWith('$basePath/finance/') ||
+        path.startsWith('$basePath/v1/finance/') ||
+        path == '$basePath/v1/households' ||
+        path.startsWith('$basePath/v1/households/') ||
         path == '$basePath/groq/chat/completions';
   }
 

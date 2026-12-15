@@ -63,6 +63,8 @@ class LocalDbService {
         '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
+  static String newSyncClientId() => _newStableId();
+
   static Future<Database> get db async {
     if (_db != null) return _db!;
     _db = await _initDb();
@@ -118,7 +120,7 @@ class LocalDbService {
 
     return await openDatabase(
       path,
-      version: 32,
+      version: 33,
       onCreate: (db, version) async {
         // 1. Cuentas
         await db.execute('''
@@ -277,6 +279,7 @@ class LocalDbService {
 
         await _insertDefaultCategories(db);
         await _insertDefaultAccountTypes(db);
+        await _upgradeCloudSyncSchema(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -576,8 +579,134 @@ class LocalDbService {
             ")",
           );
         }
+        if (oldVersion < 33) {
+          await _upgradeCloudSyncSchema(db);
+        }
       },
     );
+  }
+
+  static const _cloudSyncTables = [
+    'accounts',
+    'transactions',
+    'assets',
+    'subscriptions',
+    'savings_goals',
+    'personal_debts',
+    'household_expense_shares',
+    'household_settlements',
+    'card_payment_schedules',
+    'transaction_methods',
+    'account_types',
+    'household_members',
+  ];
+
+  static Future<void> _upgradeCloudSyncSchema(DatabaseExecutor db) async {
+    if (!await _hasColumn(db, 'local_households', 'cloudHouseholdId')) {
+      await db.execute(
+        'ALTER TABLE local_households ADD COLUMN cloudHouseholdId INTEGER',
+      );
+    }
+    if (!await _hasColumn(db, 'local_households', 'cloudUserId')) {
+      await db.execute(
+        'ALTER TABLE local_households ADD COLUMN cloudUserId TEXT',
+      );
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_control (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        applyingRemote INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.insert('sync_control', {
+      'id': 1,
+      'applyingRemote': 0,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_cursors (
+        resource TEXT NOT NULL,
+        scopeKey TEXT NOT NULL,
+        version TEXT NOT NULL,
+        PRIMARY KEY (resource, scopeKey)
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_tombstones (
+        tableName TEXT NOT NULL,
+        clientId TEXT NOT NULL,
+        version TEXT,
+        createdAt TEXT NOT NULL,
+        PRIMARY KEY (tableName, clientId)
+      )
+    ''');
+
+    for (final table in _cloudSyncTables) {
+      if (!await _hasColumn(db, table, 'syncCloudId')) {
+        await db.execute('ALTER TABLE $table ADD COLUMN syncCloudId INTEGER');
+      }
+      for (final column in [
+        'cloudClientId',
+        'cloudVersion',
+        'cloudDeletedAt',
+      ]) {
+        if (!await _hasColumn(db, table, column)) {
+          await db.execute('ALTER TABLE $table ADD COLUMN $column TEXT');
+        }
+      }
+      await db.execute('''
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_${table}_cloud_client_id
+        ON $table (cloudClientId)
+        WHERE cloudClientId IS NOT NULL
+      ''');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS ix_${table}_sync_cloud_id
+        ON $table (syncCloudId)
+        WHERE syncCloudId IS NOT NULL
+      ''');
+
+      final insertGuard = switch (table) {
+        'account_types' => ' AND NEW.id > 5',
+        'transaction_methods' => ' AND NEW.isDefault = 0',
+        _ => '',
+      };
+      final triggerPrefix = 'sync_${table}';
+      await db.execute('''
+        CREATE TRIGGER IF NOT EXISTS ${triggerPrefix}_insert
+        AFTER INSERT ON $table
+        WHEN COALESCE(
+          (SELECT applyingRemote FROM sync_control WHERE id = 1), 0
+        ) = 0 AND NEW.is_synced = 1$insertGuard
+        BEGIN
+          UPDATE $table SET is_synced = 0 WHERE id = NEW.id;
+        END
+      ''');
+      await db.execute('''
+        CREATE TRIGGER IF NOT EXISTS ${triggerPrefix}_update
+        AFTER UPDATE ON $table
+        WHEN COALESCE(
+          (SELECT applyingRemote FROM sync_control WHERE id = 1), 0
+        ) = 0 AND OLD.is_synced = 1
+        BEGIN
+          UPDATE $table SET is_synced = 0 WHERE id = NEW.id;
+        END
+      ''');
+      await db.execute('''
+        CREATE TRIGGER IF NOT EXISTS ${triggerPrefix}_delete
+        AFTER DELETE ON $table
+        WHEN COALESCE(
+          (SELECT applyingRemote FROM sync_control WHERE id = 1), 0
+        ) = 0 AND OLD.cloudClientId IS NOT NULL
+        BEGIN
+          INSERT OR REPLACE INTO sync_tombstones (
+            tableName, clientId, version, createdAt
+          ) VALUES (
+            '$table', OLD.cloudClientId, OLD.cloudVersion,
+            STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')
+          );
+        END
+      ''');
+    }
   }
 
   static Future<void> _createHouseholdTables(DatabaseExecutor db) async {
@@ -3160,6 +3289,72 @@ class LocalDbService {
         'ownerName': owner['name'],
         'members': members.where((member) => member['isActive'] == 1).toList(),
       };
+    });
+  }
+
+  static Future<int?> getLinkedCloudHouseholdId(String localHouseholdId) async {
+    final client = await db;
+    final rows = await client.query(
+      'local_households',
+      columns: ['cloudHouseholdId'],
+      where: 'id = ?',
+      whereArgs: [localHouseholdId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['cloudHouseholdId'] as int?;
+  }
+
+  static Future<String?> getLinkedCloudUserId(String localHouseholdId) async {
+    final client = await db;
+    final rows = await client.query(
+      'local_households',
+      columns: ['cloudUserId'],
+      where: 'id = ?',
+      whereArgs: [localHouseholdId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['cloudUserId'] as String?;
+  }
+
+  static Future<void> linkLocalHouseholdToCloud({
+    required String localHouseholdId,
+    required int cloudHouseholdId,
+    required String cloudUserId,
+  }) async {
+    final client = await db;
+    await client.transaction((txn) async {
+      final rows = await txn.query(
+        'local_households',
+        columns: ['cloudHouseholdId', 'cloudUserId'],
+        where: 'id = ?',
+        whereArgs: [localHouseholdId],
+        limit: 1,
+      );
+      if (rows.isEmpty) throw StateError('No se encontró el hogar local.');
+      final existing = rows.first['cloudHouseholdId'] as int?;
+      if (existing != null && existing != cloudHouseholdId) {
+        throw StateError(
+          'El hogar local ya está vinculado a otro hogar cloud.',
+        );
+      }
+      final existingUserId = rows.first['cloudUserId'] as String?;
+      if (existingUserId != null && existingUserId != cloudUserId) {
+        throw StateError(
+          'El hogar local ya está vinculado a otra cuenta cloud.',
+        );
+      }
+      await txn.update(
+        'local_households',
+        {
+          'cloudHouseholdId': cloudHouseholdId,
+          'cloudUserId': cloudUserId,
+          'updatedAt': DateTime.now().toUtc().toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [localHouseholdId],
+      );
     });
   }
 

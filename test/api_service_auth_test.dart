@@ -97,6 +97,28 @@ void main() {
     expect(groqToken, 'bnk-access');
   });
 
+  test('versioned household requests attach the access token', () async {
+    final payload = base64Url
+        .encode(utf8.encode(jsonEncode({'sub': '42'})))
+        .replaceAll('=', '');
+    final accessToken = 'header.$payload.signature';
+    await ApiService.saveTokens(
+      accessToken: accessToken,
+      refreshToken: 'refresh-token',
+    );
+    ApiService.httpClient = MockClient((request) async {
+      expect(request.url.path, endsWith('/api/v1/households'));
+      expect(request.headers['x-access-token'], accessToken);
+      return http.Response('{"households":[]}', 200);
+    });
+
+    expect(await ApiService.getAuthenticatedUserId(), '42');
+    expect(
+      await ApiService.requestJson(method: 'GET', path: '/v1/households'),
+      {'households': []},
+    );
+  });
+
   test(
     'an access token without a refresh token does not start a session',
     () async {
