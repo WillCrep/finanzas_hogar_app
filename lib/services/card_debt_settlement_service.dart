@@ -73,17 +73,25 @@ class CardDebtSettlementService {
     return latestFullPayment;
   }
 
+  static bool _isHistoricalInstallmentPayment(
+    Map<String, dynamic> transaction,
+  ) {
+    return transaction['description']?.toString().startsWith(
+          'Abono histórico',
+        ) ??
+        false;
+  }
+
   static int nonHistoricalInstallmentPaymentCount(
     Iterable<Map<String, dynamic>> transactions,
     String planId,
   ) {
     return transactions
         .where(
-          (tx) =>
-              tx['installmentPlanId'] == planId &&
-              tx['type'] == 'INCOME' &&
-              !(tx['description']?.toString().startsWith('Abono histórico') ??
-                  false),
+          (transaction) =>
+              transaction['installmentPlanId'] == planId &&
+              transaction['type'] == 'INCOME' &&
+              !_isHistoricalInstallmentPayment(transaction),
         )
         .length;
   }
@@ -97,6 +105,60 @@ class CardDebtSettlementService {
     final basePaid = (plan['installmentPaid'] as num? ?? 0).toInt();
     return basePaid +
         nonHistoricalInstallmentPaymentCount(transactions, planId);
+  }
+
+  static DateTime? installmentCompletionDate(
+    Map<String, dynamic> plan,
+    Iterable<Map<String, dynamic>> transactions,
+  ) {
+    final planId = plan['installmentPlanId'] as String?;
+    if (planId == null) return null;
+
+    final total = (plan['installmentTotal'] as num? ?? 0).toInt();
+    final basePaid = (plan['installmentPaid'] as num? ?? 0).toInt();
+    final paymentCountNeeded = (total - basePaid).clamp(0, total).toInt();
+    if (total <= 0 || paymentCountNeeded == 0) return null;
+
+    final paymentDates = <DateTime>[];
+    for (final transaction in transactions) {
+      if (transaction['installmentPlanId'] != planId ||
+          transaction['type'] != 'INCOME' ||
+          _isHistoricalInstallmentPayment(transaction)) {
+        continue;
+      }
+      final date = DateTime.tryParse(transaction['date'] as String? ?? '');
+      if (date != null) paymentDates.add(date);
+    }
+    paymentDates.sort();
+    if (paymentDates.length < paymentCountNeeded) return null;
+    return paymentDates[paymentCountNeeded - 1];
+  }
+
+  static bool shouldArchiveSettledInstallmentPlan({
+    required Map<String, dynamic> plan,
+    required Iterable<Map<String, dynamic>> transactions,
+    required DateTime now,
+  }) {
+    final transactionList = transactions.toList();
+    final total = (plan['installmentTotal'] as num? ?? 0).toInt();
+    if (total <= 0 || paidInstallmentsCount(plan, transactionList) < total) {
+      return false;
+    }
+
+    final completedDate = installmentCompletionDate(plan, transactionList);
+    if (completedDate == null) return false;
+
+    final cutoffDate = DateTime(
+      now.year,
+      now.month,
+      now.day,
+    ).subtract(const Duration(days: 7));
+    final paymentDay = DateTime(
+      completedDate.year,
+      completedDate.month,
+      completedDate.day,
+    );
+    return !paymentDay.isAfter(cutoffDate);
   }
 
   static int pendingInstallmentsCount(

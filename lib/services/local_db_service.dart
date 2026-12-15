@@ -1277,6 +1277,100 @@ class LocalDbService {
     });
   }
 
+  static Future<int> recordPersonalDebtRepayment({
+    required int debtId,
+    required int accountId,
+    required double amount,
+    required String date,
+    String? memberId,
+    String? paidBy,
+  }) async {
+    if (!amount.isFinite || amount <= 0) {
+      throw ArgumentError('El monto del abono debe ser mayor que cero.');
+    }
+
+    final client = await db;
+    return client.transaction((txn) async {
+      final debts = await txn.query(
+        'personal_debts',
+        where: 'id = ?',
+        whereArgs: [debtId],
+        limit: 1,
+      );
+      if (debts.isEmpty) throw StateError('No existe la deuda $debtId.');
+      final debt = debts.first;
+      if (debt['direction'] != 'TO_THIRD_PARTY') {
+        throw StateError('La deuda no corresponde a un pago a terceros.');
+      }
+
+      final total = (debt['amount'] as num).toDouble();
+      final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+      if (amount > total - paid + 0.005) {
+        throw ArgumentError('El abono supera el saldo pendiente.');
+      }
+
+      final currency = debt['currency'] as String? ?? 'PEN';
+      final accountRows = await txn.query(
+        'accounts',
+        where: 'id = ?',
+        whereArgs: [accountId],
+        limit: 1,
+      );
+      if (accountRows.isEmpty) {
+        throw StateError('No existe la cuenta de salida seleccionada.');
+      }
+      final account = accountRows.first;
+      if ((account['currency'] as String? ?? 'PEN') != currency) {
+        throw ArgumentError('La cuenta debe usar la moneda de la deuda.');
+      }
+      final balance = (account['balance'] as num? ?? 0).toDouble();
+      if (!_isCreditAccount(account) && balance - amount < -0.005) {
+        throw ArgumentError(
+          'Saldo insuficiente. La cuenta tiene ${balance.toStringAsFixed(2)}.',
+        );
+      }
+
+      final transactionId = await txn.insert('transactions', {
+        'accountId': accountId,
+        'category': 'Pago de deuda personal',
+        'account': account['name'],
+        'amount': amount,
+        'type': 'EXPENSE',
+        'date': date,
+        'description':
+            'Abono a ${debt['creditorName'] ?? 'tercero'} - ${debt['title']}',
+        'paidBy': paidBy,
+        'memberId': memberId,
+        'currency': currency,
+        'isHousehold': 0,
+        'transactionMethod': 'Pago de deuda personal',
+        'accountAmount': amount,
+        'reimbursementDebtId': debtId,
+        'is_synced': 0,
+      });
+      final updatedBalance = await txn.rawUpdate(
+        'UPDATE accounts SET balance = balance - ? WHERE id = ?',
+        [amount, accountId],
+      );
+      if (updatedBalance == 0) {
+        throw StateError('No existe la cuenta de salida seleccionada.');
+      }
+
+      final newPaid = (paid + amount).clamp(0, total).toDouble();
+      await txn.update(
+        'personal_debts',
+        {
+          'paidAmount': newPaid,
+          'status': newPaid >= total - 0.005 ? 'PAID' : 'OPEN',
+          'is_synced': 0,
+        },
+        where: 'id = ?',
+        whereArgs: [debtId],
+      );
+      return transactionId;
+    });
+  }
+
   static Future<int> recordSelfDebtPayment({
     required int debtId,
     required int destinationAccountId,
@@ -1510,15 +1604,21 @@ class LocalDbService {
       );
       if (selected.isEmpty) return 0;
       final transaction = selected.first;
-      final linkedSelfDebtId = transaction['reimbursementDebtId'] as int?;
-      if (linkedSelfDebtId != null) {
+      final linkedDebtId = transaction['reimbursementDebtId'] as int?;
+      if (linkedDebtId != null) {
         final debts = await txn.query(
           'personal_debts',
           where: 'id = ?',
-          whereArgs: [linkedSelfDebtId],
+          whereArgs: [linkedDebtId],
           limit: 1,
         );
-        if (debts.isNotEmpty && debts.first['direction'] == 'TO_SELF') {
+        final isSelfDebtPayment =
+            debts.isNotEmpty && debts.first['direction'] == 'TO_SELF';
+        final isPersonalDebtPayment =
+            debts.isNotEmpty &&
+            debts.first['direction'] == 'TO_THIRD_PARTY' &&
+            transaction['type'] == 'EXPENSE';
+        if (isSelfDebtPayment || isPersonalDebtPayment) {
           final debt = debts.first;
           final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
           final amount =
@@ -1536,7 +1636,7 @@ class LocalDbService {
               'is_synced': 0,
             },
             where: 'id = ?',
-            whereArgs: [linkedSelfDebtId],
+            whereArgs: [linkedDebtId],
           );
         }
       }

@@ -38,6 +38,12 @@ Widget buildCategoryIcon(
 
   final name = (category?['name'] as String? ?? '').toLowerCase();
   final icon = switch (name) {
+    final value when value.contains('reembolso') =>
+      Icons.call_received_outlined,
+    final value when value.contains('pago de deuda personal') =>
+      Icons.call_made_outlined,
+    final value when value.contains('reposici') =>
+      Icons.account_balance_wallet_outlined,
     final value
         when value.contains('pago de tarjeta') ||
             value.contains('abono de tarjeta') =>

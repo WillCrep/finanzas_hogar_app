@@ -74,6 +74,7 @@ class MainScreen extends StatefulWidget {
 class _MainScreenState extends State<MainScreen> {
   int currentIndex = 0;
   int planningSection = 0;
+  bool _showSettledInstallmentPlans = false;
   bool isLoading = true;
 
   // Datos globales
@@ -1102,6 +1103,7 @@ class _MainScreenState extends State<MainScreen> {
                 Row(
                   children: [
                     if (transaction['transferId'] == null &&
+                        transaction['reimbursementDebtId'] == null &&
                         !isReimbursement &&
                         !isCardPayment)
                       Expanded(
@@ -1121,6 +1123,7 @@ class _MainScreenState extends State<MainScreen> {
                         ),
                       ),
                     if (transaction['transferId'] == null &&
+                        transaction['reimbursementDebtId'] == null &&
                         !isReimbursement &&
                         !isCardPayment)
                       const SizedBox(width: 8),
@@ -1132,10 +1135,15 @@ class _MainScreenState extends State<MainScreen> {
                         onPressed: () async {
                           final linkedDescription =
                               transaction['transferId'] != null
-                              ? 'La transferencia completa se eliminará y se corregirán los saldos de ambas cuentas.'
+                              ? transaction['reimbursementDebtId'] != null
+                                    ? 'La transferencia completa se eliminará, se corregirán los saldos de ambas cuentas y el abono volverá a quedar pendiente en la deuda.'
+                                    : 'La transferencia completa se eliminará y se corregirán los saldos de ambas cuentas.'
                               : transaction['installmentPlanId'] != null &&
                                     transaction['type'] == 'EXPENSE'
                               ? 'También se eliminarán los abonos registrados para este plan y se corregirá el saldo de la cuenta.'
+                              : transaction['reimbursementDebtId'] != null &&
+                                    transaction['type'] == 'EXPENSE'
+                              ? 'El saldo de la cuenta se corregirá y el abono volverá a quedar pendiente en la deuda.'
                               : isReimbursement
                               ? (transaction['reimbursementDebtId'] != null
                                     ? 'El saldo de la cuenta se corregirá y el monto volverá a quedar pendiente en la deuda.'
@@ -4663,39 +4671,98 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   Widget _buildBillsAndGoalsTab(bool isWide) {
+    final installmentTransactions = allTransactions
+        .cast<Map<String, dynamic>>();
+    final activeInstallmentPlans = <Map<String, dynamic>>[];
+    final archivedInstallmentPlans = <Map<String, dynamic>>[];
+    for (final plan in _creditInstallmentPlans()) {
+      final shouldArchive =
+          CardDebtSettlementService.shouldArchiveSettledInstallmentPlan(
+            plan: plan,
+            transactions: installmentTransactions,
+            now: DateTime.now(),
+          );
+      (shouldArchive ? archivedInstallmentPlans : activeInstallmentPlans).add(
+        plan,
+      );
+    }
+    final showingArchivedPlans =
+        _showSettledInstallmentPlans && archivedInstallmentPlans.isNotEmpty;
+    final installmentPlans = showingArchivedPlans
+        ? archivedInstallmentPlans
+        : activeInstallmentPlans;
     return ListView(
       padding: EdgeInsets.symmetric(horizontal: isWide ? 28 : 16, vertical: 16),
       children: [
-        _planningSwitcher(),
-        const SizedBox(height: 16),
-        const Text(
-          'Cuotas de tarjetas',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        _planningHeader(
+          title: 'Pagos y cuotas',
+          description: 'Ten a la vista tus próximos compromisos.',
+          icon: Icons.event_note_outlined,
+          accent: AppColors.pastelHoney,
         ),
-        const SizedBox(height: 6),
-        const Text(
-          'El gasto aparece una sola vez por el total. Los abonos de tarjeta reducen la deuda y quedan registrados como pagos.',
-          style: TextStyle(fontSize: 12, color: Colors.grey),
+        const SizedBox(height: 22),
+        _planningSectionTitle(
+          title: showingArchivedPlans ? 'Cuotas pagadas' : 'Cuotas de tarjeta',
+          icon: Icons.credit_card_outlined,
+          count: installmentPlans.length,
         ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: _showCardPaymentSimulator,
-          icon: const Icon(Icons.calculate_outlined),
-          label: const Text('Simular / registrar pago de tarjeta'),
-        ),
-        const SizedBox(height: 14),
-        if (_creditInstallmentPlans().isEmpty)
-          const Text(
-            'No hay compras en cuotas registradas.',
-            style: TextStyle(color: Colors.grey, fontSize: 13),
+        if (!showingArchivedPlans)
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'El gasto se registra una sola vez por el total; los abonos reducen la deuda y quedan como pagos.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.tonalIcon(
+                    onPressed: _showCardPaymentSimulator,
+                    icon: const Icon(Icons.calculate_outlined, size: 18),
+                    label: const Text('Simular'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (showingArchivedPlans)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: OutlinedButton.icon(
+              onPressed: () =>
+                  setState(() => _showSettledInstallmentPlans = false),
+              icon: const Icon(Icons.arrow_back),
+              label: const Text('Volver a cuotas activas'),
+            ),
+          ),
+        if (installmentPlans.isEmpty)
+          _planningEmptyState(
+            icon: Icons.credit_card_outlined,
+            title: showingArchivedPlans
+                ? 'Aún no hay cuotas archivadas'
+                : 'No hay cuotas activas',
+            description: showingArchivedPlans
+                ? 'Las cuotas completamente pagadas aparecerán aquí después de siete días.'
+                : 'Las compras registradas aparecerán en esta sección.',
           )
         else
-          ..._creditInstallmentPlans().map((plan) {
+          ...installmentPlans.map((plan) {
             final total = (plan['installmentTotal'] as num).toInt();
             final paid = CardDebtSettlementService.paidInstallmentsCount(
               plan,
-              allTransactions.cast<Map<String, dynamic>>(),
+              installmentTransactions,
             );
+            final completedDate =
+                CardDebtSettlementService.installmentCompletionDate(
+                  plan,
+                  installmentTransactions,
+                );
             final planAccount = accounts
                 .cast<Map<String, dynamic>?>()
                 .firstWhere(
@@ -4720,164 +4787,187 @@ class _MainScreenState extends State<MainScreen> {
             final pending = (total - paid).clamp(0, total).toInt();
             return Card(
               margin: const EdgeInsets.only(bottom: 10),
-              child: Column(
-                children: [
-                  ListTile(
-                    leading: const CircleAvatar(
-                      backgroundColor: Color(0x22F6BD60),
-                      child: Icon(
-                        Icons.credit_card,
-                        color: AppColors.pastelHoney,
-                      ),
-                    ),
-                    title: Text(
-                      plan['description']?.toString().isNotEmpty == true
-                          ? plan['description'].toString()
-                          : 'Compra en cuotas',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                    subtitle: Text(
-                      '${plan['account']} • $paid de $total pagadas • ${_format(amount, installmentCurrency)} por cuota$convertedAmountLabel\nPendientes: $pending',
-                    ),
-                    isThreeLine: true,
-                    onTap: () => _showTransactionDetail(plan),
-                    trailing: IconButton(
-                      tooltip: 'Editar cuota',
-                      icon: const Icon(Icons.edit_outlined, size: 20),
-                      onPressed: () => _editInstallmentPlan(plan),
-                    ),
-                  ),
-                  if (pending > 0)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: () =>
-                                  _registerInstallmentPayment(plan),
-                              icon: const Icon(
-                                Icons.payments_outlined,
-                                size: 18,
-                              ),
-                              label: const Text('Abonar 1 cuota'),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: FilledButton.tonalIcon(
-                              onPressed: () => _liquidateInstallmentPlan(plan),
-                              icon: const Icon(
-                                Icons.done_all_outlined,
-                                size: 18,
-                              ),
-                              label: const Text('Liquidar cuotas'),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
-            );
-          }),
-        if (planningSection != 0) ...[
-          const SizedBox(height: 24),
-          // Metas de Ahorro
-          const Text(
-            'Metas de Ahorro',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 10),
-          if (savingsGoals.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 8),
-              child: Text(
-                'No hay metas activas. Presiona + para crear una.',
-                style: TextStyle(color: Colors.grey, fontSize: 13),
-              ),
-            )
-          else
-            ...savingsGoals.map((g) {
-              final target = (g['targetAmount'] as num).toDouble();
-              final saved = _goalSavedAmount(
-                Map<String, dynamic>.from(g as Map),
-              );
-              final curr = g['currency'] as String? ?? 'PEN';
-              final progress = (saved / (target > 0 ? target : 1)).clamp(
-                0.0,
-                1.0,
-              );
-
-              return Card(
-                margin: const EdgeInsets.only(bottom: 10),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => _showTransactionDetail(plan),
                 child: Padding(
-                  padding: const EdgeInsets.all(14),
+                  padding: const EdgeInsets.all(15),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Text(
-                            g['name'],
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 15,
+                          Container(
+                            width: 44,
+                            height: 44,
+                            decoration: BoxDecoration(
+                              color: AppColors.pastelHoney.withValues(
+                                alpha: 0.18,
+                              ),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: const Icon(
+                              Icons.credit_card_outlined,
+                              color: AppColors.pastelHoney,
                             ),
                           ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              plan['description']?.toString().isNotEmpty == true
+                                  ? plan['description'].toString()
+                                  : 'Compra en cuotas',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          if (!showingArchivedPlans)
+                            IconButton(
+                              tooltip: 'Editar cuota',
+                              icon: const Icon(Icons.edit_outlined, size: 20),
+                              onPressed: () => _editInstallmentPlan(plan),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          _planningInfoChip(
+                            icon: Icons.account_balance_outlined,
+                            label: plan['account'].toString(),
+                          ),
+                          _planningInfoChip(
+                            icon: Icons.check_circle_outline,
+                            label: '$paid de $total pagadas',
+                          ),
+                          if (paid >= total)
+                            _planningInfoChip(
+                              icon: Icons.check_circle_outline,
+                              label: completedDate == null
+                                  ? 'Pagada'
+                                  : 'Pagada ${DateFormat('dd/MM/yyyy').format(completedDate)}',
+                              accent: AppColors.pastelMint,
+                            )
+                          else
+                            _planningInfoChip(
+                              icon: Icons.hourglass_bottom,
+                              label: '$pending pendientes',
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
                           Text(
-                            '${(progress * 100).toInt()}%',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              color: AppColors.pastelMint,
+                            _format(amount, installmentCurrency),
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w800),
+                          ),
+                          const SizedBox(width: 6),
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 2),
+                            child: Text(
+                              'por cuota$convertedAmountLabel',
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
                             ),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 8),
-                      LinearProgressIndicator(
-                        value: progress,
-                        backgroundColor: Colors.grey.withOpacity(0.2),
-                        color: AppColors.pastelMint,
-                        minHeight: 8,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '${_format(saved, curr)} de ${_format(target, curr)}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: Colors.grey,
+                      if (pending > 0) ...[
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: () =>
+                                    _registerInstallmentPayment(plan),
+                                icon: const Icon(
+                                  Icons.payments_outlined,
+                                  size: 18,
+                                ),
+                                label: const Text('Abonar cuota'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: FilledButton.tonalIcon(
+                                onPressed: () =>
+                                    _liquidateInstallmentPlan(plan),
+                                icon: const Icon(
+                                  Icons.done_all_outlined,
+                                  size: 18,
+                                ),
+                                label: const Text('Liquidar'),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
-              );
-            }),
-        ],
-
-        const SizedBox(height: 24),
-
-        // Suscripciones y Pagos Fijos
-        const Text(
-          'Suscripciones y Pagos Fijos',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-        ),
-        const SizedBox(height: 10),
-        const Text(
-          'Registra el pago con el icono de billete y completa el formulario de gasto. Si activas el registro automático, la app crea el gasto con los datos guardados al abrirse en o después del vencimiento; no realiza el cargo bancario.',
-          style: TextStyle(fontSize: 12, color: Colors.grey),
-        ),
-        const SizedBox(height: 10),
-        if (subscriptions.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 8),
-            child: Text(
-              'No hay suscripciones registradas. Presiona + para agregar una.',
-              style: TextStyle(color: Colors.grey, fontSize: 13),
+              ),
+            );
+          }),
+        if (!showingArchivedPlans && archivedInstallmentPlans.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: OutlinedButton.icon(
+              onPressed: () =>
+                  setState(() => _showSettledInstallmentPlans = true),
+              icon: const Icon(Icons.history),
+              label: Text(
+                'Ver cuotas pagadas (${archivedInstallmentPlans.length})',
+              ),
             ),
+          ),
+        const SizedBox(height: 18),
+        _planningSectionTitle(
+          title: 'Pagos fijos y suscripciones',
+          icon: Icons.calendar_month_outlined,
+          count: subscriptions.length,
+        ),
+        Card(
+          margin: const EdgeInsets.only(bottom: 12),
+          child: Padding(
+            padding: const EdgeInsets.all(13),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.info_outline,
+                  size: 19,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    'El registro automático crea el gasto al vencer; no realiza cargos bancarios.',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (subscriptions.isEmpty)
+          _planningEmptyState(
+            icon: Icons.calendar_month_outlined,
+            title: 'No hay pagos fijos registrados',
+            description: 'Usa + para agregar una suscripción o un pago fijo.',
           )
         else
           ...subscriptions.map((s) {
@@ -4911,90 +5001,278 @@ class _MainScreenState extends State<MainScreen> {
                 : DateTime.tryParse(lastPayment['date'] as String? ?? '');
             return Card(
               margin: const EdgeInsets.only(bottom: 10),
-              child: ListTile(
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
                 onTap: () => _showSubDialog(subscriptionToEdit: item),
-                leading: CircleAvatar(
-                  backgroundColor: AppColors.pastelHoney.withValues(alpha: 0.2),
-                  child: const Icon(
-                    Icons.calendar_month,
-                    color: AppColors.pastelHoney,
-                  ),
-                ),
-                title: Text(
-                  s['name'],
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                subtitle: Text(
-                  'Vence el día ${s['dueDay']} de cada mes • ${s['accountName']}${variableAmount ? ' • Monto variable' : ''}${autoPayment ? ' • Registro automático' : ''}\n'
-                  'Próximo vencimiento ${DateFormat('dd/MM/yyyy').format(dueDate)} • '
-                  '${paidPayment == null ? 'Pendiente' : 'Pagado el ${paidDate == null ? '-' : DateFormat('dd/MM/yyyy').format(paidDate)}'}'
-                  '${lastPayment != null && lastPayment['subscriptionDueDate'] != dueDateString && lastDueDate != null && lastPaidDate != null ? '\nÚltimo pago: ${DateFormat('dd/MM/yyyy').format(lastPaidDate)} (venc. ${DateFormat('dd/MM/yyyy').format(lastDueDate)})' : ''}',
-                ),
-                isThreeLine: true,
-                trailing: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      variableAmount
-                          ? (estimatedAmount > 0
-                                ? 'Estimado ${_format(estimatedAmount, curr)}'
-                                : 'Monto pendiente')
-                          : _format(s['amount'], curr),
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.pastelCoral,
-                      ),
-                    ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          tooltip: paidPayment == null
-                              ? 'Registrar pago'
-                              : 'Ver pago registrado',
-                          icon: Icon(
-                            paidPayment == null
-                                ? Icons.payments_outlined
-                                : Icons.receipt_long_outlined,
+                child: Padding(
+                  padding: const EdgeInsets.all(15),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 44,
+                            height: 44,
+                            decoration: BoxDecoration(
+                              color: AppColors.pastelHoney.withValues(
+                                alpha: 0.18,
+                              ),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: const Icon(
+                              Icons.calendar_month_outlined,
+                              color: AppColors.pastelHoney,
+                            ),
                           ),
-                          color: paidPayment == null
-                              ? AppColors.pastelMint
-                              : AppColors.pastelSage,
-                          onPressed: paidPayment == null
-                              ? () => _registerSubscriptionPayment(item)
-                              : () => _showTransactionDetail(paidPayment),
-                        ),
-                        PopupMenuButton<String>(
-                          tooltip: 'Opciones',
-                          onSelected: (value) {
-                            if (value == 'edit') {
-                              _showSubDialog(subscriptionToEdit: item);
-                            } else if (value == 'link-existing') {
-                              _linkExistingSubscriptionPayment(item);
-                            } else {
-                              _showSubscriptionAutomationDialog(item);
-                            }
-                          },
-                          itemBuilder: (context) => const [
-                            PopupMenuItem(
-                              value: 'edit',
-                              child: Text('Editar pago'),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  s['name'],
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  'Día ${s['dueDay']} · ${s['accountName']}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.bodySmall
+                                      ?.copyWith(
+                                        color: Theme.of(
+                                          context,
+                                        ).colorScheme.onSurfaceVariant,
+                                      ),
+                                ),
+                              ],
                             ),
-                            PopupMenuItem(
-                              value: 'automation',
-                              child: Text('Recordatorios y automatización'),
-                            ),
-                            PopupMenuItem(
-                              value: 'link-existing',
-                              child: Text('Vincular gasto existente'),
-                            ),
+                          ),
+                          PopupMenuButton<String>(
+                            tooltip: 'Opciones',
+                            onSelected: (value) {
+                              if (value == 'edit') {
+                                _showSubDialog(subscriptionToEdit: item);
+                              } else if (value == 'link-existing') {
+                                _linkExistingSubscriptionPayment(item);
+                              } else {
+                                _showSubscriptionAutomationDialog(item);
+                              }
+                            },
+                            itemBuilder: (context) => const [
+                              PopupMenuItem(
+                                value: 'edit',
+                                child: Text('Editar pago'),
+                              ),
+                              PopupMenuItem(
+                                value: 'automation',
+                                child: Text('Recordatorios y automatización'),
+                              ),
+                              PopupMenuItem(
+                                value: 'link-existing',
+                                child: Text('Vincular gasto existente'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                      if (variableAmount || autoPayment) ...[
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            if (variableAmount)
+                              _planningInfoChip(
+                                icon: Icons.tune,
+                                label: 'Monto variable',
+                              ),
+                            if (autoPayment)
+                              _planningInfoChip(
+                                icon: Icons.autorenew,
+                                label: 'Registro automático',
+                              ),
                           ],
                         ),
                       ],
-                    ),
-                  ],
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .surfaceContainerHighest
+                              .withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'PRÓXIMO VENCIMIENTO',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          letterSpacing: 0.6,
+                                          color: Theme.of(
+                                            context,
+                                          ).colorScheme.onSurfaceVariant,
+                                        ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    DateFormat('dd/MM/yyyy').format(dueDate),
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleSmall
+                                        ?.copyWith(fontWeight: FontWeight.w800),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            _planningInfoChip(
+                              icon: paidPayment == null
+                                  ? Icons.schedule
+                                  : Icons.check_circle_outline,
+                              label: paidPayment == null
+                                  ? 'Por pagar'
+                                  : paidDate == null
+                                  ? 'Pagado'
+                                  : 'Pagado ${DateFormat('dd/MM').format(paidDate)}',
+                              accent: paidPayment == null
+                                  ? AppColors.pastelCoral
+                                  : AppColors.pastelMint,
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (lastPayment != null &&
+                          lastPayment['subscriptionDueDate'] !=
+                              dueDateString) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: AppColors.pastelMint.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Icon(
+                                Icons.receipt_long_outlined,
+                                size: 19,
+                                color: AppColors.pastelSage,
+                              ),
+                              const SizedBox(width: 9),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'ÚLTIMO PAGO REGISTRADO',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(
+                                            letterSpacing: 0.5,
+                                            color: AppColors.pastelSage,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      lastPaidDate == null
+                                          ? 'Fecha de pago no disponible'
+                                          : 'Pagado el ${DateFormat('dd/MM/yyyy').format(lastPaidDate)}',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                    ),
+                                    if (lastDueDate != null) ...[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        'Correspondía al vencimiento ${DateFormat('dd/MM/yyyy').format(lastDueDate)}',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(
+                                              color: Theme.of(
+                                                context,
+                                              ).colorScheme.onSurfaceVariant,
+                                            ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  variableAmount ? 'MONTO ESTIMADO' : 'IMPORTE',
+                                  style: Theme.of(context).textTheme.labelSmall
+                                      ?.copyWith(
+                                        letterSpacing: 0.6,
+                                        color: Theme.of(
+                                          context,
+                                        ).colorScheme.onSurfaceVariant,
+                                      ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  variableAmount
+                                      ? (estimatedAmount > 0
+                                            ? _format(estimatedAmount, curr)
+                                            : 'Por definir')
+                                      : _format(s['amount'], curr),
+                                  style: Theme.of(context).textTheme.titleMedium
+                                      ?.copyWith(
+                                        fontWeight: FontWeight.w800,
+                                        color: AppColors.pastelCoral,
+                                      ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: paidPayment == null
+                                ? () => _registerSubscriptionPayment(item)
+                                : () => _showTransactionDetail(paidPayment),
+                            icon: Icon(
+                              paidPayment == null
+                                  ? Icons.payments_outlined
+                                  : Icons.receipt_long_outlined,
+                              size: 18,
+                            ),
+                            label: Text(
+                              paidPayment == null ? 'Registrar' : 'Ver pago',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             );
@@ -5007,144 +5285,347 @@ class _MainScreenState extends State<MainScreen> {
   // TAB 5: CATEGORÍAS (INGRESOS, GASTOS/PRODUCTOS Y PATRIMONIO)
   // =========================================================================
   Widget _buildPersonalDebtsTab(bool isWide) {
+    final groupedDebts = PersonalDebtService.groupPersonalDebts(personalDebts);
+    final debtsByPerson = PersonalDebtService.groupPersonalDebtsByPerson(
+      personalDebts,
+    );
+    final selfDebts = groupedDebts
+        .where((debt) => debt['direction'] == 'TO_SELF')
+        .toList();
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 100),
+      padding: EdgeInsets.fromLTRB(isWide ? 28 : 16, 16, isWide ? 28 : 16, 100),
       children: [
-        _planningSwitcher(),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Deudas',
-                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-            FilledButton.icon(
-              onPressed: _showPersonalDebtDialog,
-              icon: const Icon(Icons.add),
-              label: const Text('Nueva'),
-            ),
-          ],
+        _planningHeader(
+          title: 'Deudas',
+          description: 'Organiza lo que debes y lo que te deben.',
+          icon: Icons.handshake_outlined,
+          accent: AppColors.pastelLavender,
         ),
-        const SizedBox(height: 8),
-        Text(
-          'Las deudas del hogar pendientes se mantienen aquí entre meses hasta registrar el pago. También puedes registrar obligaciones personales.',
-          style: Theme.of(
-            context,
-          ).textTheme.bodyMedium?.copyWith(color: Colors.grey),
-        ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 22),
         if (localHouseholdProfile != null) ...[
-          const Text(
-            'Deudas pendientes del hogar',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          _planningSectionTitle(
+            title: 'Deudas del hogar',
+            icon: Icons.people_outline,
+            count: householdDebts.length,
           ),
-          const SizedBox(height: 8),
           if (householdDebts.isEmpty)
-            const Card(
-              child: ListTile(
-                leading: Icon(Icons.check_circle_outline),
-                title: Text('No hay deudas pendientes del hogar'),
-              ),
+            _planningEmptyState(
+              icon: Icons.check_circle_outline,
+              title: 'Todo está al día',
+              description: 'No hay deudas pendientes entre integrantes.',
             )
           else
             ...householdDebts.map(
               (debt) => Card(
-                child: ListTile(
-                  leading: const Icon(
-                    Icons.people_outline,
-                    color: AppColors.pastelLavender,
-                  ),
-                  title: Text(
-                    '${debt['fromName']} → ${debt['toName']}',
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: Text(
-                    'Pendiente: ${_format(debt['amount'] as num)}',
-                  ),
-                  trailing: TextButton(
-                    onPressed: () => _showSettleDebtDialog(debt),
-                    child: const Text('Registrar pago'),
+                margin: const EdgeInsets.only(bottom: 10),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: AppColors.pastelLavender.withValues(
+                                alpha: 0.16,
+                              ),
+                              borderRadius: BorderRadius.circular(13),
+                            ),
+                            child: const Icon(
+                              Icons.people_outline,
+                              color: AppColors.pastelLavender,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              '${debt['fromName']} → ${debt['toName']}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            _format(debt['amount'] as num),
+                            style: Theme.of(context).textTheme.titleSmall
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                  color: AppColors.pastelCoral,
+                                ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: () => _showSettleDebtDialog(debt),
+                          icon: const Icon(Icons.payments_outlined, size: 18),
+                          label: const Text('Registrar pago'),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
             ),
-          const SizedBox(height: 16),
-          const Divider(),
-          const SizedBox(height: 8),
-          const Text(
-            'Deudas personales',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 18),
         ],
-        if (personalDebts.isEmpty)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                children: const [
-                  Icon(
-                    Icons.handshake_outlined,
-                    size: 44,
-                    color: AppColors.pastelSage,
-                  ),
-                  SizedBox(height: 10),
-                  Text('Aún no tienes deudas personales registradas'),
-                  Text(
-                    'Usa “Nueva” para registrar una obligación personal.',
-                    textAlign: TextAlign.center,
-                  ),
-                ],
-              ),
-            ),
+        _planningSectionTitle(
+          title: 'Entre personas',
+          icon: Icons.person_outline,
+          count: debtsByPerson.length,
+        ),
+        if (debtsByPerson.isEmpty)
+          _planningEmptyState(
+            icon: Icons.handshake_outlined,
+            title: 'Sin saldos entre personas',
+            description: 'Los préstamos y cobros pendientes aparecerán aquí.',
           )
         else
-          ...PersonalDebtService.groupPersonalDebts(personalDebts).map((debt) {
-            final remaining = debt['remaining'] as double;
-            final entries =
-                (debt['entries'] as List<Map<String, dynamic>>).length;
-            final self = debt['direction'] == 'TO_SELF';
-            final receivable = debt['direction'] == 'FROM_THIRD_PARTY';
-            final currency = debt['currency'] as String? ?? 'PEN';
+          ...debtsByPerson.map((personGroup) {
+            final balances =
+                personGroup['balances'] as List<Map<String, dynamic>>;
+            final hasReceivables = balances.any(
+              (balance) => balance['direction'] == 'FROM_THIRD_PARTY',
+            );
+            final hasPayables = balances.any(
+              (balance) => balance['direction'] == 'TO_THIRD_PARTY',
+            );
+            final entryCount = balances.fold<int>(
+              0,
+              (count, balance) =>
+                  count +
+                  (balance['entries'] as List<Map<String, dynamic>>).length,
+            );
             return Card(
-              child: ListTile(
-                leading: CircleAvatar(
-                  backgroundColor:
-                      (self ? AppColors.pastelSky : AppColors.pastelHoney)
-                          .withOpacity(.18),
-                  child: Icon(
-                    self
-                        ? Icons.account_balance_wallet_outlined
-                        : Icons.person_outline,
-                    color: self ? AppColors.pastelSky : AppColors.pastelHoney,
+              margin: const EdgeInsets.only(bottom: 10),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(15, 15, 15, 12),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 44,
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: AppColors.pastelLavender.withValues(
+                              alpha: 0.16,
+                            ),
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: const Icon(
+                            Icons.person_outline,
+                            color: AppColors.pastelLavender,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                personGroup['name'] as String,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                '$entryCount ${entryCount == 1 ? 'obligación' : 'obligaciones'}'
+                                '${hasReceivables && hasPayables ? ' · saldos en ambos sentidos' : ''}',
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onSurfaceVariant,
+                                    ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                title: Text(
-                  debt['title'] as String,
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                subtitle: Text(
-                  '${receivable
-                      ? 'Te debe'
-                      : self
-                      ? 'Reponer a'
-                      : 'Acreedor'} • $entries ${entries == 1 ? 'concepto' : 'conceptos'}\n${debt['status'] == 'PAID' ? (receivable ? 'Cobrado' : 'Pagada') : 'Pendiente: ${_format(remaining, currency)}'}',
-                ),
-                isThreeLine: true,
-                trailing: debt['status'] == 'PAID'
-                    ? const Icon(
-                        Icons.check_circle,
-                        color: AppColors.pastelMint,
-                      )
-                    : const Icon(Icons.chevron_right),
-                onTap: () => _showPersonalDebtDetails(debt),
+                  for (var index = 0; index < balances.length; index++) ...[
+                    if (index > 0) const Divider(height: 1, indent: 15),
+                    Builder(
+                      builder: (context) {
+                        final balance = balances[index];
+                        final receivable =
+                            balance['direction'] == 'FROM_THIRD_PARTY';
+                        final remaining = balance['remaining'] as double;
+                        final currency =
+                            balance['currency'] as String? ?? 'PEN';
+                        final isPaid = balance['status'] == 'PAID';
+                        final entries =
+                            (balance['entries'] as List<Map<String, dynamic>>)
+                                .length;
+                        final accent = receivable
+                            ? AppColors.pastelMint
+                            : AppColors.pastelCoral;
+                        return InkWell(
+                          onTap: () => _showPersonalDebtDetails(balance),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 12, 14, 12),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  receivable
+                                      ? Icons.call_received_outlined
+                                      : Icons.call_made_outlined,
+                                  color: accent,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        receivable ? 'Te debe' : 'Tú debes',
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        '$entries ${entries == 1 ? 'concepto' : 'conceptos'} · $currency · ${isPaid ? (receivable ? 'Cobrado' : 'Pagado') : 'Pendiente'}',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(
+                                              color: Theme.of(
+                                                context,
+                                              ).colorScheme.onSurfaceVariant,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  isPaid
+                                      ? 'Al día'
+                                      : _format(remaining, currency),
+                                  style: Theme.of(context).textTheme.titleSmall
+                                      ?.copyWith(
+                                        fontWeight: FontWeight.w800,
+                                        color: isPaid
+                                            ? AppColors.pastelMint
+                                            : accent,
+                                      ),
+                                ),
+                                const SizedBox(width: 4),
+                                Icon(
+                                  Icons.chevron_right,
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
               ),
             );
           }),
+        if (selfDebts.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          _planningSectionTitle(
+            title: 'Deudas contigo mismo',
+            icon: Icons.account_balance_wallet_outlined,
+            count: selfDebts.length,
+          ),
+          ...selfDebts.map((debt) {
+            final remaining = debt['remaining'] as double;
+            final currency = debt['currency'] as String? ?? 'PEN';
+            final entries =
+                (debt['entries'] as List<Map<String, dynamic>>).length;
+            final account = accounts.cast<Map<String, dynamic>?>().firstWhere(
+              (item) => item?['id'] == debt['accountId'],
+              orElse: () => null,
+            );
+            final accountName =
+                account?['name'] as String? ?? 'Cuenta personal';
+            final isPaid = debt['status'] == 'PAID';
+            return Card(
+              margin: const EdgeInsets.only(bottom: 10),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => _showPersonalDebtDetails(debt),
+                child: Padding(
+                  padding: const EdgeInsets.all(15),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: AppColors.pastelSky.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: const Icon(
+                          Icons.account_balance_wallet_outlined,
+                          color: AppColors.pastelSky,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              accountName,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '$entries ${entries == 1 ? 'concepto' : 'conceptos'} · Reponer a mi cuenta',
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                            ),
+                            const SizedBox(height: 7),
+                            Text(
+                              isPaid
+                                  ? 'Repuesto'
+                                  : 'Pendiente ${_format(remaining, currency)}',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w800,
+                                color: isPaid
+                                    ? AppColors.pastelMint
+                                    : AppColors.pastelCoral,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }),
+        ],
       ],
     );
   }
@@ -5157,79 +5638,261 @@ class _MainScreenState extends State<MainScreen> {
     final currency = groupedDebt['currency'] as String? ?? 'PEN';
     final amount = groupedDebt['amount'] as double;
     final remaining = groupedDebt['remaining'] as double;
-    final title = groupedDebt['title'] as String;
+    final self = groupedDebt['direction'] == 'TO_SELF';
     final receivable = groupedDebt['direction'] == 'FROM_THIRD_PARTY';
+    final account = self
+        ? accounts.cast<Map<String, dynamic>?>().firstWhere(
+            (item) => item?['id'] == groupedDebt['accountId'],
+            orElse: () => null,
+          )
+        : null;
+    final title = self
+        ? (account?['name'] as String? ?? 'Mi cuenta')
+        : (groupedDebt['title'] as String);
+    final paid = (amount - remaining).clamp(0, amount).toDouble();
+    final accent = receivable
+        ? AppColors.pastelMint
+        : self
+        ? AppColors.pastelSky
+        : AppColors.pastelCoral;
 
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.fromLTRB(
-          20,
-          20,
-          20,
-          MediaQuery.of(ctx).viewInsets.bottom + 20,
-        ),
-        child: SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: Theme.of(
-                  ctx,
-                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Total: ${_format(amount, currency)}  •  Pendiente: ${_format(remaining, currency)}',
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 12),
-              ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.of(ctx).size.height * 0.55,
-                ),
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  itemCount: entries.length,
-                  separatorBuilder: (_, __) => const Divider(height: 1),
-                  itemBuilder: (_, index) {
-                    final debt = entries[index];
-                    final total = (debt['amount'] as num).toDouble();
-                    final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
-                    final entryRemaining = (total - paid)
-                        .clamp(0, total)
-                        .toDouble();
-                    final paidInFull = entryRemaining <= 0.005;
-                    final entryTitle =
-                        (debt['title'] as String?)?.trim().isNotEmpty == true
-                        ? debt['title'] as String
-                        : 'Deuda';
-
-                    return ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(entryTitle),
-                      subtitle: Text(
-                        'Total: ${_format(total, currency)}\n'
-                        '${paidInFull ? (receivable ? 'Cobrado' : 'Pagada') : 'Pendiente: ${_format(entryRemaining, currency)}'}',
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.78,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(14),
                       ),
-                      trailing: paidInFull
-                          ? const Icon(
-                              Icons.check_circle,
-                              color: AppColors.pastelMint,
-                            )
-                          : const Icon(Icons.chevron_right),
-                      onTap: () async {
-                        Navigator.pop(ctx);
-                        await _showPersonalDebtDetail(debt);
-                      },
-                    );
-                  },
+                      child: Icon(
+                        self
+                            ? Icons.account_balance_wallet_outlined
+                            : Icons.person_outline,
+                        color: accent,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(ctx).textTheme.titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w800),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            receivable
+                                ? 'Te deben'
+                                : self
+                                ? 'Reponer a mi cuenta'
+                                : 'Tú debes',
+                            style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                              color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-            ],
+                const SizedBox(height: 16),
+                Card(
+                  color: accent.withValues(alpha: 0.1),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          remaining <= 0.005
+                              ? (receivable ? 'SALDO COBRADO' : 'DEUDA SALDADA')
+                              : (receivable
+                                    ? 'SALDO POR COBRAR'
+                                    : 'SALDO PENDIENTE'),
+                          style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
+                            letterSpacing: 0.7,
+                            color: accent,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          _format(remaining, currency),
+                          style: Theme.of(ctx).textTheme.headlineSmall
+                              ?.copyWith(
+                                color: accent,
+                                fontWeight: FontWeight.w800,
+                              ),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Total ${_format(amount, currency)}',
+                                style: Theme.of(ctx).textTheme.bodySmall,
+                              ),
+                            ),
+                            Text(
+                              'Abonado ${_format(paid, currency)}',
+                              style: Theme.of(ctx).textTheme.bodySmall
+                                  ?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Conceptos',
+                        style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    _planningInfoChip(
+                      icon: Icons.receipt_long_outlined,
+                      label: '${entries.length}',
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: ListView.separated(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    itemCount: entries.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
+                    itemBuilder: (_, index) {
+                      final debt = entries[index];
+                      final entryTotal = (debt['amount'] as num).toDouble();
+                      final entryPaid = (debt['paidAmount'] as num? ?? 0)
+                          .toDouble();
+                      final entryRemaining = (entryTotal - entryPaid)
+                          .clamp(0, entryTotal)
+                          .toDouble();
+                      final paidInFull = entryRemaining <= 0.005;
+                      final entryTitle =
+                          (debt['title'] as String?)?.trim().isNotEmpty == true
+                          ? debt['title'] as String
+                          : 'Deuda';
+                      final progress = entryTotal > 0
+                          ? (entryPaid / entryTotal).clamp(0.0, 1.0).toDouble()
+                          : 0.0;
+
+                      return Card(
+                        margin: EdgeInsets.zero,
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () async {
+                            Navigator.pop(ctx);
+                            await _showPersonalDebtDetail(debt);
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        entryTitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Icon(
+                                      paidInFull
+                                          ? Icons.check_circle_outline
+                                          : Icons.chevron_right,
+                                      color: paidInFull
+                                          ? AppColors.pastelMint
+                                          : Theme.of(
+                                              ctx,
+                                            ).colorScheme.onSurfaceVariant,
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                LinearProgressIndicator(
+                                  value: progress,
+                                  minHeight: 6,
+                                  borderRadius: BorderRadius.circular(6),
+                                  color: paidInFull
+                                      ? AppColors.pastelMint
+                                      : accent,
+                                  backgroundColor: accent.withValues(
+                                    alpha: 0.14,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        'Abonado ${_format(entryPaid, currency)} de ${_format(entryTotal, currency)}',
+                                        style: Theme.of(ctx).textTheme.bodySmall
+                                            ?.copyWith(
+                                              color: Theme.of(
+                                                ctx,
+                                              ).colorScheme.onSurfaceVariant,
+                                            ),
+                                      ),
+                                    ),
+                                    Text(
+                                      paidInFull
+                                          ? (receivable
+                                                ? 'Cobrado'
+                                                : self
+                                                ? 'Repuesto'
+                                                : 'Saldada')
+                                          : _format(entryRemaining, currency),
+                                      style: Theme.of(ctx).textTheme.labelLarge
+                                          ?.copyWith(
+                                            color: paidInFull
+                                                ? AppColors.pastelMint
+                                                : accent,
+                                            fontWeight: FontWeight.w800,
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -5247,11 +5910,17 @@ class _MainScreenState extends State<MainScreen> {
     final title = (debt['title'] as String?)?.trim().isNotEmpty == true
         ? debt['title'] as String
         : 'Deuda';
+    final account = self
+        ? accounts.cast<Map<String, dynamic>?>().firstWhere(
+            (item) => item?['id'] == debt['accountId'],
+            orElse: () => null,
+          )
+        : null;
     final person = self
-        ? 'Mi cuenta'
-        : (debt['creditorName'] as String?)?.trim().isNotEmpty == true
-        ? debt['creditorName'] as String
-        : 'Tercero';
+        ? (account?['name'] as String? ?? 'Mi cuenta')
+        : ((debt['creditorName'] as String?)?.trim().isNotEmpty == true
+              ? debt['creditorName'] as String
+              : 'Tercero');
     final note = (debt['note'] as String?)?.trim();
     final dueDateValue = debt['dueDate'] as String?;
     String? dueDateLabel;
@@ -5262,90 +5931,180 @@ class _MainScreenState extends State<MainScreen> {
       }
     }
 
+    final paidProgress = total > 0
+        ? (paid / total).clamp(0.0, 1.0).toDouble()
+        : 0.0;
+    final accent = receivable
+        ? AppColors.pastelMint
+        : self
+        ? AppColors.pastelSky
+        : AppColors.pastelCoral;
+    final paymentLabel = receivable
+        ? 'Registrar cobro'
+        : self
+        ? 'Registrar reposición'
+        : 'Registrar abono';
+
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.fromLTRB(
-          20,
-          20,
-          20,
-          MediaQuery.of(ctx).viewInsets.bottom + 20,
-        ),
-        child: SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: Theme.of(
-                  ctx,
-                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 12),
-              _buildDebtDetailRow(
-                'Persona',
-                person,
-                icon: self
-                    ? Icons.account_balance_wallet_outlined
-                    : Icons.person_outline,
-              ),
-              _buildDebtDetailRow(
-                'Tipo',
-                receivable
-                    ? 'Me deben'
-                    : self
-                    ? 'Reponer a mi cuenta'
-                    : 'Yo debo',
-                icon: Icons.swap_horiz,
-              ),
-              _buildDebtDetailRow(
-                'Total',
-                _format(total, currency),
-                icon: Icons.attach_money,
-              ),
-              _buildDebtDetailRow(
-                'Pagado',
-                _format(paid, currency),
-                icon: Icons.check_circle_outline,
-              ),
-              _buildDebtDetailRow(
-                remaining <= 0.005
-                    ? (receivable ? 'Estado' : 'Estado')
-                    : 'Pendiente',
-                remaining <= 0.005
-                    ? (receivable ? 'Cobrado' : 'Pagada')
-                    : _format(remaining, currency),
-                icon: remaining <= 0.005
-                    ? Icons.check_circle
-                    : Icons.hourglass_bottom,
-              ),
-              if (dueDateLabel != null)
-                _buildDebtDetailRow(
-                  'Vencimiento',
-                  dueDateLabel,
-                  icon: Icons.calendar_today_outlined,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.78,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Icon(
+                        self
+                            ? Icons.account_balance_wallet_outlined
+                            : Icons.person_outline,
+                        color: accent,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(ctx).textTheme.titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w800),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '$person · ${receivable
+                                ? 'Te debe'
+                                : self
+                                ? 'Reponer a mi cuenta'
+                                : 'Tú debes'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                              color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-              if (note != null && note.isNotEmpty)
-                _buildDebtDetailRow('Nota', note, icon: Icons.notes_outlined),
-              if (remaining > 0.005) ...[
                 const SizedBox(height: 16),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
+                Card(
+                  color: accent.withValues(alpha: 0.1),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          remaining <= 0.005
+                              ? 'DEUDA SALDADA'
+                              : (receivable
+                                    ? 'SALDO POR COBRAR'
+                                    : self
+                                    ? 'SALDO POR REPONER'
+                                    : 'SALDO POR PAGAR'),
+                          style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
+                            letterSpacing: 0.7,
+                            color: accent,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          _format(remaining, currency),
+                          style: Theme.of(ctx).textTheme.headlineSmall
+                              ?.copyWith(
+                                color: accent,
+                                fontWeight: FontWeight.w800,
+                              ),
+                        ),
+                        const SizedBox(height: 12),
+                        LinearProgressIndicator(
+                          value: paidProgress,
+                          minHeight: 7,
+                          borderRadius: BorderRadius.circular(7),
+                          color: accent,
+                          backgroundColor: accent.withValues(alpha: 0.16),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '${_format(paid, currency)} abonado de ${_format(total, currency)}',
+                          style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Expanded(
+                  child: ListView(
+                    padding: const EdgeInsets.only(top: 4),
+                    children: [
+                      _buildDebtDetailRow(
+                        'Persona',
+                        person,
+                        icon: self
+                            ? Icons.account_balance_wallet_outlined
+                            : Icons.person_outline,
+                      ),
+                      _buildDebtDetailRow(
+                        'Tipo',
+                        receivable
+                            ? 'Te deben'
+                            : self
+                            ? 'Reponer a mi cuenta'
+                            : 'Tú debes',
+                        icon: Icons.swap_horiz,
+                      ),
+                      _buildDebtDetailRow(
+                        'Monto original',
+                        _format(total, currency),
+                        icon: Icons.attach_money,
+                      ),
+                      if (dueDateLabel != null)
+                        _buildDebtDetailRow(
+                          'Vencimiento',
+                          dueDateLabel,
+                          icon: Icons.calendar_today_outlined,
+                        ),
+                      if (note != null && note.isNotEmpty)
+                        _buildDebtDetailRow(
+                          'Nota',
+                          note,
+                          icon: Icons.notes_outlined,
+                        ),
+                    ],
+                  ),
+                ),
+                if (remaining > 0.005)
+                  FilledButton.icon(
                     onPressed: () async {
                       Navigator.pop(ctx);
                       await _showDebtPaymentDialog(debt);
                     },
                     icon: const Icon(Icons.payments_outlined),
-                    label: Text(
-                      receivable ? 'Registrar cobro' : 'Registrar abono',
-                    ),
+                    label: Text(paymentLabel),
                   ),
-                ),
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -5358,24 +6117,40 @@ class _MainScreenState extends State<MainScreen> {
     required IconData icon,
   }) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: const EdgeInsets.symmetric(vertical: 10),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, size: 20, color: Colors.grey),
-          const SizedBox(width: 10),
+          Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(11),
+            ),
+            child: Icon(
+              icon,
+              size: 18,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   label,
-                  style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
                 ),
                 const SizedBox(height: 2),
                 Text(
                   value,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
+                  style: Theme.of(
+                    context,
+                  ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700),
                 ),
               ],
             ),
@@ -5525,9 +6300,119 @@ class _MainScreenState extends State<MainScreen> {
     );
   }
 
+  Widget _debtPaymentDialogHeading({
+    required String title,
+    required String subtitle,
+    required IconData icon,
+    required Color accent,
+  }) {
+    return Row(
+      children: [
+        Container(
+          width: 42,
+          height: 42,
+          decoration: BoxDecoration(
+            color: accent.withValues(alpha: 0.16),
+            borderRadius: BorderRadius.circular(13),
+          ),
+          child: Icon(icon, color: accent),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
+              const SizedBox(height: 2),
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _debtPaymentBalanceCard({
+    required TextEditingController controller,
+    required String label,
+    required String currency,
+    required double remaining,
+    required Color accent,
+    required String hint,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label.toUpperCase(),
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: accent,
+              letterSpacing: 0.6,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _format(remaining, currency),
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                    color: accent,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                onPressed: () {
+                  controller.text = remaining.toStringAsFixed(2);
+                },
+                icon: const Icon(Icons.done_all, size: 17),
+                label: const Text('Usar saldo'),
+              ),
+            ],
+          ),
+          Text(
+            hint,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String? _validateDebtPaymentAmount(String? value, double remaining) {
+    final amount = double.tryParse(value?.trim().replaceAll(',', '.') ?? '');
+    if (amount == null || !amount.isFinite || amount <= 0) {
+      return 'Ingresa un monto mayor que cero.';
+    }
+    if (amount > remaining + 0.005) {
+      return 'El monto supera el saldo pendiente.';
+    }
+    return null;
+  }
+
   Future<void> _showDebtPaymentDialog(Map<String, dynamic> debt) async {
     final total = (debt['amount'] as num).toDouble();
     final paid = (debt['paidAmount'] as num? ?? 0).toDouble();
+    final remaining = (total - paid).clamp(0, total).toDouble();
+    if (remaining <= 0.005) return;
+
     if (debt['direction'] == 'FROM_THIRD_PARTY') {
       final currency = debt['currency'] as String? ?? 'PEN';
       final eligibleAccounts = accounts
@@ -5564,76 +6449,131 @@ class _MainScreenState extends State<MainScreen> {
       )) {
         selectedAccountId = debt['accountId'] as int;
       }
-      final ctrl = TextEditingController(
-        text: (total - paid).toStringAsFixed(2),
+      final controller = TextEditingController(
+        text: remaining.toStringAsFixed(2),
       );
+      final formKey = GlobalKey<FormState>();
       final saved = await showDialog<bool>(
         context: context,
         builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setM) => AlertDialog(
-            title: const Text('Registrar cobro'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<int>(
-                  value: selectedAccountId,
-                  decoration: const InputDecoration(labelText: 'Recibir en'),
-                  items: eligibleAccounts
-                      .map(
-                        (account) => DropdownMenuItem<int>(
-                          value: account['id'] as int,
-                          child: Text(account['name'] as String),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) {
-                    if (value != null) {
-                      setM(() => selectedAccountId = value);
+          builder: (ctx, setM) {
+            final creditorName =
+                (debt['creditorName'] as String?)?.trim().isNotEmpty == true
+                ? debt['creditorName'] as String
+                : 'esta persona';
+            return AlertDialog(
+              scrollable: true,
+              title: _debtPaymentDialogHeading(
+                title: 'Registrar cobro',
+                subtitle: '$creditorName · ${debt['title']}',
+                icon: Icons.call_received_outlined,
+                accent: AppColors.pastelMint,
+              ),
+              content: Form(
+                key: formKey,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _debtPaymentBalanceCard(
+                      controller: controller,
+                      label: 'Saldo por cobrar',
+                      currency: currency,
+                      remaining: remaining,
+                      accent: AppColors.pastelMint,
+                      hint:
+                          'Puedes cobrar el total o registrar un cobro parcial.',
+                    ),
+                    const SizedBox(height: 14),
+                    DropdownButtonFormField<int>(
+                      initialValue: selectedAccountId,
+                      decoration: const InputDecoration(
+                        labelText: 'Recibir el dinero en',
+                        prefixIcon: Icon(Icons.account_balance_wallet_outlined),
+                      ),
+                      items: eligibleAccounts
+                          .map(
+                            (account) => DropdownMenuItem<int>(
+                              value: account['id'] as int,
+                              child: Text(account['name'] as String),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (value) {
+                        if (value != null) {
+                          setM(() => selectedAccountId = value);
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: controller,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'Monto a cobrar ($currency)',
+                        prefixIcon: const Icon(Icons.payments_outlined),
+                      ),
+                      validator: (value) =>
+                          _validateDebtPaymentAmount(value, remaining),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Selecciona la cuenta donde recibiste el dinero. Usa una tarjeta solo si el cobro se abonó directamente a ella.',
+                      style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('Cancelar'),
+                ),
+                FilledButton.icon(
+                  onPressed: () {
+                    if (formKey.currentState?.validate() == true) {
+                      Navigator.pop(ctx, true);
                     }
                   },
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  'Selecciona la cuenta donde recibiste el dinero. Usa la tarjeta solo si el pago se abonó directamente a ella.',
-                  style: TextStyle(fontSize: 12, color: Colors.grey),
-                ),
-                TextField(
-                  controller: ctrl,
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                  ),
-                  decoration: InputDecoration(
-                    labelText: 'Monto cobrado ($currency)',
-                  ),
+                  icon: const Icon(Icons.check),
+                  label: const Text('Registrar cobro'),
                 ),
               ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancelar'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Guardar'),
-              ),
-            ],
-          ),
+            );
+          },
         ),
       );
-      if (saved != true) return;
-      final payment = double.tryParse(ctrl.text.replaceAll(',', '.')) ?? 0;
-      if (payment <= 0 || payment > total - paid + 0.005) {
+      if (!mounted || saved != true) {
+        controller.dispose();
+        return;
+      }
+      final payment =
+          double.tryParse(controller.text.trim().replaceAll(',', '.')) ?? 0;
+      if (!payment.isFinite || payment <= 0 || payment > remaining + 0.005) {
+        controller.dispose();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('El monto debe estar dentro del saldo por cobrar.'),
+          ),
+        );
+        return;
+      }
+      final profile = localHouseholdProfile;
+      if (profile == null) {
+        controller.dispose();
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              'Ingresa un monto válido dentro del saldo pendiente.',
+              'Configura el perfil del hogar para registrar cobros.',
             ),
           ),
         );
         return;
       }
-      final profile = localHouseholdProfile!;
       final activeMemberId =
           profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
       final members = (profile['members'] as List<dynamic>)
@@ -5657,6 +6597,7 @@ class _MainScreenState extends State<MainScreen> {
         memberId: activeMemberId,
         paidBy: member['name'] as String,
       );
+      controller.dispose();
       await loadLocalData();
       return;
     }
@@ -5669,6 +6610,17 @@ class _MainScreenState extends State<MainScreen> {
           const SnackBar(
             content: Text(
               'Esta deuda no tiene una cuenta destino configurada.',
+            ),
+          ),
+        );
+        return;
+      }
+      final profile = localHouseholdProfile;
+      if (profile == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Configura el perfil del hogar para registrar reposiciones.',
             ),
           ),
         );
@@ -5688,83 +6640,121 @@ class _MainScreenState extends State<MainScreen> {
         selectedSourceAccountId = eligibleAccounts.first['id'] as int;
         selectedSource = 'ACCOUNT:$selectedSourceAccountId';
       }
-      final ctrl = TextEditingController(
-        text: (total - paid).toStringAsFixed(2),
+      final controller = TextEditingController(
+        text: remaining.toStringAsFixed(2),
       );
+      final formKey = GlobalKey<FormState>();
       final saved = await showDialog<bool>(
         context: context,
         builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setM) => AlertDialog(
-            title: const Text('Registrar abono'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<String>(
-                  initialValue: selectedSource,
-                  decoration: const InputDecoration(
-                    labelText: 'Origen del abono',
-                  ),
-                  items: [
-                    const DropdownMenuItem(
-                      value: 'DEPOSIT',
-                      child: Text('Depósito'),
+          builder: (ctx, setM) {
+            final account = accounts.cast<Map<String, dynamic>?>().firstWhere(
+              (item) => item?['id'] == destinationAccountId,
+              orElse: () => null,
+            );
+            final accountName = account?['name'] as String? ?? 'mi cuenta';
+            return AlertDialog(
+              scrollable: true,
+              title: _debtPaymentDialogHeading(
+                title: 'Registrar reposición',
+                subtitle: 'A $accountName',
+                icon: Icons.account_balance_wallet_outlined,
+                accent: AppColors.pastelSky,
+              ),
+              content: Form(
+                key: formKey,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _debtPaymentBalanceCard(
+                      controller: controller,
+                      label: 'Saldo por reponer',
+                      currency: currency,
+                      remaining: remaining,
+                      accent: AppColors.pastelSky,
+                      hint:
+                          'Completa el saldo para cerrar la reposición o ingresa menos para abonar parcialmente.',
                     ),
-                    ...eligibleAccounts.map(
-                      (account) => DropdownMenuItem(
-                        value: 'ACCOUNT:${account['id']}',
-                        child: Text(account['name'] as String),
+                    const SizedBox(height: 14),
+                    DropdownButtonFormField<String>(
+                      initialValue: selectedSource,
+                      decoration: const InputDecoration(
+                        labelText: 'Origen del dinero',
+                        prefixIcon: Icon(Icons.account_balance_outlined),
                       ),
+                      items: [
+                        const DropdownMenuItem(
+                          value: 'DEPOSIT',
+                          child: Text('Depósito'),
+                        ),
+                        ...eligibleAccounts.map(
+                          (account) => DropdownMenuItem(
+                            value: 'ACCOUNT:${account['id']}',
+                            child: Text(account['name'] as String),
+                          ),
+                        ),
+                      ],
+                      onChanged: (value) {
+                        if (value == null) return;
+                        setM(() {
+                          selectedSource = value;
+                          selectedSourceAccountId = value.startsWith('ACCOUNT:')
+                              ? int.tryParse(value.substring(8))
+                              : null;
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: controller,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'Monto a reponer ($currency)',
+                        prefixIcon: const Icon(Icons.payments_outlined),
+                      ),
+                      validator: (value) =>
+                          _validateDebtPaymentAmount(value, remaining),
                     ),
                   ],
-                  onChanged: (value) {
-                    if (value == null) return;
-                    setM(() {
-                      selectedSource = value;
-                      selectedSourceAccountId = value.startsWith('ACCOUNT:')
-                          ? int.tryParse(value.substring(8))
-                          : null;
-                    });
-                  },
                 ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: ctrl,
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                  ),
-                  decoration: InputDecoration(
-                    labelText: 'Monto del abono ($currency)',
-                  ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('Cancelar'),
+                ),
+                FilledButton.icon(
+                  onPressed: () {
+                    if (formKey.currentState?.validate() == true) {
+                      Navigator.pop(ctx, true);
+                    }
+                  },
+                  icon: const Icon(Icons.check),
+                  label: const Text('Registrar reposición'),
                 ),
               ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancelar'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Guardar'),
-              ),
-            ],
-          ),
+            );
+          },
         ),
       );
-      if (!mounted) return;
-      if (saved != true) return;
-      final payment = double.tryParse(ctrl.text.replaceAll(',', '.')) ?? 0;
-      if (payment <= 0 || payment > total - paid + 0.005) {
+      if (!mounted || saved != true) {
+        controller.dispose();
+        return;
+      }
+      final payment =
+          double.tryParse(controller.text.trim().replaceAll(',', '.')) ?? 0;
+      if (!payment.isFinite || payment <= 0 || payment > remaining + 0.005) {
+        controller.dispose();
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text(
-              'Ingresa un monto válido dentro del saldo pendiente.',
-            ),
+            content: Text('El monto debe estar dentro del saldo por reponer.'),
           ),
         );
         return;
       }
-      final profile = localHouseholdProfile!;
       final activeMemberId =
           profile['activeMemberId'] as String? ?? profile['ownerId'] as String;
       final members = (profile['members'] as List<dynamic>)
@@ -5789,54 +6779,349 @@ class _MainScreenState extends State<MainScreen> {
           paidBy: member['name'] as String,
         );
       } on ArgumentError catch (error) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text(error.message.toString())));
-        }
+        if (!mounted) return;
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(error.message.toString())));
         return;
       } on StateError catch (error) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text(error.message)));
-        }
+        if (!mounted) return;
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(error.message)));
         return;
+      } finally {
+        controller.dispose();
       }
       await loadLocalData();
       return;
     }
 
-    final ctrl = TextEditingController(text: (total - paid).toStringAsFixed(2));
+    final currency = debt['currency'] as String? ?? 'PEN';
+    final eligibleAccounts = accounts
+        .cast<Map<String, dynamic>>()
+        .where(
+          (account) => (account['currency'] as String? ?? 'PEN') == currency,
+        )
+        .toList();
+    if (eligibleAccounts.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'No tienes una cuenta o tarjeta disponible en $currency para registrar el abono.',
+          ),
+        ),
+      );
+      return;
+    }
+    final debtAccountId = debt['accountId'] as int?;
+    var selectedAccountId =
+        eligibleAccounts.any((account) => account['id'] == debtAccountId)
+        ? debtAccountId!
+        : eligibleAccounts.first['id'] as int;
+    final creditorName =
+        (debt['creditorName'] as String?)?.trim().isNotEmpty == true
+        ? debt['creditorName'] as String
+        : 'tu acreedor';
+    final controller = TextEditingController(
+      text: remaining.toStringAsFixed(2),
+    );
+    final formKey = GlobalKey<FormState>();
     final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Registrar abono'),
-        content: TextField(
-          controller: ctrl,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(labelText: 'Monto del abono'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancelar'),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setM) => AlertDialog(
+          scrollable: true,
+          title: _debtPaymentDialogHeading(
+            title: 'Registrar abono',
+            subtitle: 'A $creditorName · ${debt['title']}',
+            icon: Icons.call_made_outlined,
+            accent: AppColors.pastelCoral,
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Guardar'),
+          content: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _debtPaymentBalanceCard(
+                  controller: controller,
+                  label: 'Saldo por pagar',
+                  currency: currency,
+                  remaining: remaining,
+                  accent: AppColors.pastelCoral,
+                  hint:
+                      'El abono se registrará como gasto y se descontará de la cuenta seleccionada.',
+                ),
+                const SizedBox(height: 14),
+                DropdownButtonFormField<int>(
+                  initialValue: selectedAccountId,
+                  decoration: const InputDecoration(
+                    labelText: 'Pagar desde cuenta o tarjeta',
+                    prefixIcon: Icon(Icons.account_balance_wallet_outlined),
+                  ),
+                  items: eligibleAccounts
+                      .map(
+                        (account) => DropdownMenuItem<int>(
+                          value: account['id'] as int,
+                          child: Text(account['name'] as String),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (value) {
+                    if (value != null) {
+                      setM(() => selectedAccountId = value);
+                    }
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: controller,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: 'Monto del abono ($currency)',
+                    prefixIcon: const Icon(Icons.payments_outlined),
+                  ),
+                  validator: (value) =>
+                      _validateDebtPaymentAmount(value, remaining),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton.icon(
+              onPressed: () {
+                if (formKey.currentState?.validate() == true) {
+                  Navigator.pop(ctx, true);
+                }
+              },
+              icon: const Icon(Icons.check),
+              label: const Text('Registrar abono'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || saved != true) {
+      controller.dispose();
+      return;
+    }
+    final payment =
+        double.tryParse(controller.text.trim().replaceAll(',', '.')) ?? 0;
+    if (!payment.isFinite || payment <= 0 || payment > remaining + 0.005) {
+      controller.dispose();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('El monto debe estar dentro del saldo por pagar.'),
+        ),
+      );
+      return;
+    }
+    final profile = localHouseholdProfile;
+    final activeMemberId =
+        profile?['activeMemberId'] as String? ?? profile?['ownerId'] as String?;
+    final members = (profile?['members'] as List<dynamic>? ?? const [])
+        .cast<Map<String, dynamic>>();
+    final member = members.firstWhere(
+      (item) => item['id'] == activeMemberId,
+      orElse: () => {'name': profile?['ownerName'] as String? ?? 'Usuario'},
+    );
+    try {
+      await LocalDbService.recordPersonalDebtRepayment(
+        debtId: debt['id'] as int,
+        accountId: selectedAccountId,
+        amount: payment,
+        date: DateFormat('yyyy-MM-dd').format(DateTime.now()),
+        memberId: activeMemberId,
+        paidBy: member['name'] as String? ?? 'Usuario',
+      );
+    } on ArgumentError catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message.toString())));
+      return;
+    } on StateError catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+      return;
+    } finally {
+      controller.dispose();
+    }
+    await loadLocalData();
+  }
+
+  Widget _planningHeader({
+    required String title,
+    required String description,
+    required IconData icon,
+    required Color accent,
+  }) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: theme.dividerColor.withValues(alpha: 0.3),
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 48,
+                height: 48,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(15),
+                ),
+                child: Icon(icon, color: accent),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      description,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        _planningSwitcher(),
+      ],
+    );
+  }
+
+  Widget _planningSectionTitle({
+    required String title,
+    required IconData icon,
+    int? count,
+  }) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        children: [
+          Icon(icon, size: 20, color: theme.colorScheme.primary),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              title,
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          if (count != null)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Text(
+                '$count',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _planningInfoChip({
+    required IconData icon,
+    required String label,
+    Color? accent,
+  }) {
+    final theme = Theme.of(context);
+    final color = accent ?? theme.colorScheme.onSurfaceVariant;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: color),
+          const SizedBox(width: 5),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: color,
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ],
       ),
     );
-    if (saved != true) return;
-    final payment = double.tryParse(ctrl.text) ?? 0;
-    if (payment <= 0) return;
-    await LocalDbService.updatePersonalDebtPayment(
-      id: debt['id'] as int,
-      paidAmount: paid + payment,
+  }
+
+  Widget _planningEmptyState({
+    required IconData icon,
+    required String title,
+    required String description,
+  }) {
+    final theme = Theme.of(context);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(22),
+        child: Column(
+          children: [
+            Icon(icon, size: 38, color: theme.colorScheme.primary),
+            const SizedBox(height: 10),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              description,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
-    await loadLocalData();
   }
 
   Widget _planningSwitcher() {
@@ -5859,6 +7144,8 @@ class _MainScreenState extends State<MainScreen> {
         ),
       ],
       selected: {planningSection},
+      showSelectedIcon: false,
+      expandedInsets: EdgeInsets.zero,
       onSelectionChanged: (value) =>
           setState(() => planningSection = value.first),
     );
@@ -5874,22 +7161,23 @@ class _MainScreenState extends State<MainScreen> {
     return ListView(
       padding: EdgeInsets.symmetric(horizontal: isWide ? 28 : 16, vertical: 16),
       children: [
-        _planningSwitcher(),
-        const SizedBox(height: 16),
-        const Text(
-          'Metas de Ahorro',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        _planningHeader(
+          title: 'Metas de ahorro',
+          description: 'Sigue tu avance y cuánto falta para cada objetivo.',
+          icon: Icons.savings_outlined,
+          accent: AppColors.pastelMint,
         ),
-        const SizedBox(height: 8),
-        const Text(
-          'Aparta objetivos de ahorro y revisa cuánto te falta para alcanzarlos.',
-          style: TextStyle(fontSize: 12, color: Colors.grey),
+        const SizedBox(height: 22),
+        _planningSectionTitle(
+          title: 'Tus objetivos',
+          icon: Icons.flag_outlined,
+          count: savingsGoals.length,
         ),
-        const SizedBox(height: 12),
         if (savingsGoals.isEmpty)
-          const Text(
-            'No hay metas activas. Presiona + para crear una.',
-            style: TextStyle(color: Colors.grey, fontSize: 13),
+          _planningEmptyState(
+            icon: Icons.savings_outlined,
+            title: 'Aún no tienes metas activas',
+            description: 'Usa + para crear un objetivo de ahorro.',
           )
         else
           ...savingsGoals.map((g) {
@@ -5900,45 +7188,133 @@ class _MainScreenState extends State<MainScreen> {
               0.0,
               1.0,
             );
+            final remaining = target > 0
+                ? (target - saved).clamp(0.0, target).toDouble()
+                : 0.0;
             return Card(
               margin: const EdgeInsets.only(bottom: 10),
               child: Padding(
-                padding: const EdgeInsets.all(14),
+                padding: const EdgeInsets.all(16),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
+                        Container(
+                          width: 42,
+                          height: 42,
+                          decoration: BoxDecoration(
+                            color: AppColors.pastelMint.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(13),
+                          ),
+                          child: const Icon(
+                            Icons.savings_outlined,
+                            color: AppColors.pastelMint,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
                         Expanded(
                           child: Text(
                             g['name'],
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontWeight: FontWeight.bold,
+                              fontWeight: FontWeight.w700,
                               fontSize: 15,
                             ),
                           ),
                         ),
-                        Text(
-                          '${(progress * 100).toInt()}%',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: AppColors.pastelMint,
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.pastelMint.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            '${(progress * 100).toInt()}%',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w800,
+                              color: AppColors.pastelSage,
+                            ),
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 16),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'AHORRADO',
+                                style: Theme.of(context).textTheme.labelSmall
+                                    ?.copyWith(
+                                      letterSpacing: 0.7,
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onSurfaceVariant,
+                                    ),
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                _format(saved, curr),
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w800),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Text(
+                              'OBJETIVO',
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(
+                                    letterSpacing: 0.7,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              _format(target, curr),
+                              style: Theme.of(context).textTheme.titleSmall
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
                     LinearProgressIndicator(
                       value: progress,
                       minHeight: 8,
-                      borderRadius: BorderRadius.circular(4),
+                      borderRadius: BorderRadius.circular(8),
+                      backgroundColor: AppColors.pastelMint.withValues(
+                        alpha: 0.16,
+                      ),
                       color: AppColors.pastelMint,
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 8),
                     Text(
-                      '${_format(saved, curr)} de ${_format(target, curr)}',
-                      style: const TextStyle(fontSize: 12, color: Colors.grey),
+                      remaining == 0
+                          ? '¡Meta alcanzada!'
+                          : 'Te faltan ${_format(remaining, curr)}',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: remaining == 0
+                            ? AppColors.pastelSage
+                            : Theme.of(context).colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ],
                 ),

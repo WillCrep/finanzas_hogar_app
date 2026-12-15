@@ -161,6 +161,126 @@ void main() {
     });
   });
 
+  group('CardDebtSettlementService settled installment archive', () {
+    final plan = {
+      'installmentPlanId': 'cc-archive',
+      'installmentTotal': 2,
+      'installmentPaid': 0,
+    };
+
+    test('archives a fully paid plan after seven calendar days', () {
+      final transactions = [
+        {
+          'installmentPlanId': 'cc-archive',
+          'type': 'INCOME',
+          'date': '2026-12-01',
+        },
+        {
+          'installmentPlanId': 'cc-archive',
+          'type': 'INCOME',
+          'date': '2026-12-08',
+        },
+      ];
+
+      expect(
+        CardDebtSettlementService.shouldArchiveSettledInstallmentPlan(
+          plan: plan,
+          transactions: transactions,
+          now: DateTime(2026, 12, 14, 23),
+        ),
+        isFalse,
+      );
+      expect(
+        CardDebtSettlementService.shouldArchiveSettledInstallmentPlan(
+          plan: plan,
+          transactions: transactions,
+          now: DateTime(2026, 12, 15),
+        ),
+        isTrue,
+      );
+    });
+
+    test(
+      'does not archive an incomplete plan or one without a payment date',
+      () {
+        expect(
+          CardDebtSettlementService.shouldArchiveSettledInstallmentPlan(
+            plan: plan,
+            transactions: [
+              {
+                'installmentPlanId': 'cc-archive',
+                'type': 'INCOME',
+                'date': '2026-12-01',
+              },
+            ],
+            now: DateTime(2026, 12, 20),
+          ),
+          isFalse,
+        );
+        expect(
+          CardDebtSettlementService.shouldArchiveSettledInstallmentPlan(
+            plan: {...plan, 'installmentPaid': 2},
+            transactions: const [],
+            now: DateTime(2026, 12, 20),
+          ),
+          isFalse,
+        );
+      },
+    );
+
+    test('uses the payment that completed a plan with historical payments', () {
+      final planWithHistory = {
+        'installmentPlanId': 'cc-archive',
+        'installmentTotal': 3,
+        'installmentPaid': 1,
+      };
+      final transactions = [
+        {
+          'installmentPlanId': 'cc-archive',
+          'type': 'INCOME',
+          'description': 'Abono histórico cuota 1/3',
+          'date': '2026-12-01',
+        },
+        {
+          'installmentPlanId': 'cc-archive',
+          'type': 'INCOME',
+          'description': 'Abono cuota 2/3',
+          'date': '2026-12-08',
+        },
+        {
+          'installmentPlanId': 'cc-archive',
+          'type': 'INCOME',
+          'description': 'Abono cuota 3/3',
+          'date': '2026-12-09',
+        },
+      ];
+
+      expect(
+        CardDebtSettlementService.installmentCompletionDate(
+          planWithHistory,
+          transactions,
+        ),
+        DateTime(2026, 12, 9),
+      );
+      expect(
+        CardDebtSettlementService.shouldArchiveSettledInstallmentPlan(
+          plan: planWithHistory,
+          transactions: transactions,
+          now: DateTime(2026, 12, 15),
+        ),
+        isFalse,
+      );
+      expect(
+        CardDebtSettlementService.shouldArchiveSettledInstallmentPlan(
+          plan: planWithHistory,
+          transactions: transactions,
+          now: DateTime(2026, 12, 16),
+        ),
+        isTrue,
+      );
+    });
+  });
+
   group('CardDebtSettlementService debt adjustment math', () {
     test('estimates principal and reconciles a legacy installment plan', () {
       final plan = {

@@ -59,6 +59,23 @@ class PersonalDebtService {
     });
   }
 
+  static List<Map<String, dynamic>> groupPersonalDebtsByPerson(
+    List<Map<String, dynamic>> debts,
+  ) {
+    final people = <String, Map<String, dynamic>>{};
+    for (final balance in groupPersonalDebts(debts)) {
+      if (balance['direction'] == 'TO_SELF') continue;
+      final name = balance['title'] as String;
+      final key = normalizedName(name);
+      final person = people.putIfAbsent(
+        key,
+        () => {'name': name, 'balances': <Map<String, dynamic>>[]},
+      );
+      (person['balances'] as List<Map<String, dynamic>>).add(balance);
+    }
+    return people.values.toList();
+  }
+
   static String _groupTitle(Map<String, dynamic> group) {
     final direction = group['direction'] as String;
     if (direction == 'TO_SELF') return 'Mi cuenta';
