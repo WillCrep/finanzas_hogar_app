@@ -80,7 +80,7 @@ void main() {
     expect(find.text('Gráficos'), findsOneWidget);
     expect(find.text('Ritmo de gasto'), findsOneWidget);
     expect(find.text('Mostrar proyección al cierre'), findsOneWidget);
-    expect(find.byType(LineChart), findsNWidgets(2));
+    expect(find.byType(LineChart), findsOneWidget);
 
     await tester.dragUntilVisible(
       find.text('Tu dinero, en perspectiva'),

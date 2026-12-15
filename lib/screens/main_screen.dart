@@ -18,11 +18,13 @@ import '../services/card_debt_settlement_service.dart';
 import '../services/payment_notification_service.dart';
 import '../services/attachment_service.dart';
 import '../services/exchange_rate_service.dart';
+import '../services/notion_asset_csv_import_service.dart';
 import '../services/personal_debt_service.dart';
 import 'dart:io';
 import '../theme/app_theme.dart';
 import '../widgets/animated_bank_card.dart';
 import '../widgets/animated_kpi_card.dart';
+import '../widgets/asset_analytics_section.dart';
 import '../widgets/category_icon.dart';
 import '../widgets/transaction_history_list.dart';
 import 'financial_charts_screen.dart';
@@ -85,6 +87,8 @@ class _MainScreenState extends State<MainScreen> {
   List<dynamic> transactions = [];
   List<dynamic> allTransactions = [];
   List<dynamic> assets = [];
+  List<dynamic> assetLocations = [];
+  List<dynamic> assetRooms = [];
   List<dynamic> subscriptions = [];
   List<dynamic> savingsGoals = [];
   List<Map<String, dynamic>> personalDebts = [];
@@ -95,6 +99,10 @@ class _MainScreenState extends State<MainScreen> {
 
   // Controladores de búsqueda y filtros locales
   final TextEditingController _searchCtrl = TextEditingController();
+  final TextEditingController _assetSearchCtrl = TextEditingController();
+  String _assetSearchQuery = '';
+  String? _assetCategoryFilter;
+  int? _assetLocationFilter;
 
   String currentScope = 'ALL';
   String currentType = '';
@@ -474,7 +482,11 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
-  void _openFinancialCharts() {
+  void _openFinancialCharts({
+    bool showAssets = false,
+    String? initialAssetCategory,
+    int? initialAssetLocationId,
+  }) {
     if (isLoading) return;
     final chartTransactions = allTransactions
         .where((transaction) {
@@ -495,6 +507,15 @@ class _MainScreenState extends State<MainScreen> {
           body: FinancialChartsScreen(
             accounts: accounts.cast<Map<String, dynamic>>(),
             transactions: chartTransactions,
+            assets: assets
+                .map((asset) => Map<String, dynamic>.from(asset as Map))
+                .toList(),
+            assetLocations: assetLocations
+                .map((location) => Map<String, dynamic>.from(location as Map))
+                .toList(),
+            initialSection: showAssets ? 'ASSETS' : 'CASHFLOW',
+            initialCategory: initialAssetCategory,
+            initialLocationId: initialAssetLocationId,
           ),
         ),
       ),
@@ -580,6 +601,7 @@ class _MainScreenState extends State<MainScreen> {
   void dispose() {
     PaymentNotificationService.onNotificationTap = null;
     _searchCtrl.dispose();
+    _assetSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -641,6 +663,8 @@ class _MainScreenState extends State<MainScreen> {
         (transaction) => visibleAccountIds.contains(transaction['accountId']),
       );
       final localAssets = await LocalDbService.getLocalAssets();
+      final localAssetLocations = await LocalDbService.getLocalAssetLocations();
+      final localAssetRooms = await LocalDbService.getLocalAssetRooms();
       final localSubscriptions = await LocalDbService.getLocalSubscriptions();
       try {
         await PaymentNotificationService.synchronize(localSubscriptions);
@@ -789,6 +813,8 @@ class _MainScreenState extends State<MainScreen> {
             },
           )
           .toList();
+      assetLocations = localAssetLocations;
+      assetRooms = localAssetRooms;
       subscriptions = localSubscriptions;
       savingsGoals = localSavingsGoals;
       personalDebts = localPersonalDebts;
@@ -1242,9 +1268,7 @@ class _MainScreenState extends State<MainScreen> {
     if (filePath == null || !await File(filePath).exists()) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('El archivo adjunto no está disponible.'),
-          ),
+          SnackBar(content: Text('El archivo adjunto no está disponible.')),
         );
       }
       return;
@@ -1463,7 +1487,7 @@ class _MainScreenState extends State<MainScreen> {
         incomeCategories.isEmpty ||
         expenseCategories.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           content: Text(
             'Necesitas cuentas y categorías para registrar el pago.',
           ),
@@ -2422,100 +2446,1021 @@ class _MainScreenState extends State<MainScreen> {
   // =========================================================================
   // TAB 3: PATRIMONIO E INVENTARIO (ASSETS)
   // =========================================================================
+  Map<String, dynamic>? _findAssetLocation(int? id) {
+    if (id == null) return null;
+    for (final rawLocation in assetLocations) {
+      final location = Map<String, dynamic>.from(rawLocation as Map);
+      if (location['id'] == id) return location;
+    }
+    return null;
+  }
+
+  List<String> _assetRoomNamesForLocation(int? locationId, {String? preserve}) {
+    if (locationId == null) return [];
+    final names = assetRooms
+        .map((room) => Map<String, dynamic>.from(room as Map))
+        .where((room) => room['locationId'] == locationId)
+        .map((room) => room['name'] as String)
+        .toList();
+    if (preserve?.trim().isNotEmpty == true && !names.contains(preserve)) {
+      names.add(preserve!);
+    }
+    return names;
+  }
+
+  String _assetLocationName(Map<String, dynamic> asset) =>
+      _findAssetLocation(asset['locationId'] as int?)?['name'] as String? ??
+      'Ubicación sin especificar';
+
+  String _assetLocationStatusLabel(String? status) => switch (status) {
+    'STORED' => 'Guardado',
+    'IN_CUSTODY' => 'Encargado a otra persona',
+    'IN_TRANSIT' => 'En tránsito',
+    _ => 'En esta ubicación',
+  };
+
+  Widget _assetCategoryIcon(
+    Map<String, dynamic> asset, {
+    double size = 20,
+    Color? color,
+  }) {
+    final assetCategories = _assetCategories(asset);
+    final primaryName =
+        (asset['category'] as String? ??
+                (assetCategories.isEmpty
+                    ? 'Otros bienes'
+                    : assetCategories.first))
+            .trim();
+    for (final rawCategory in categories) {
+      final category = Map<String, dynamic>.from(rawCategory as Map);
+      if (category['type'] == 'ASSET' &&
+          (category['name'] as String).trim().toLowerCase() ==
+              primaryName.toLowerCase()) {
+        return _categoryIconWidget(category, size: size, color: color);
+      }
+    }
+    return _categoryIconWidget(
+      {'name': primaryName, 'type': 'ASSET'},
+      size: size,
+      color: color,
+    );
+  }
+
   Widget _buildAssetsTab(bool isWide) {
+    final allAssets = assets
+        .map((asset) => Map<String, dynamic>.from(asset as Map))
+        .toList();
+    final totalValue = allAssets.fold<num>(
+      0,
+      (total, asset) => total + ((asset['currentEstimatedValue'] as num?) ?? 0),
+    );
+    final totalPurchasePrice = allAssets.fold<num>(
+      0,
+      (total, asset) => total + ((asset['purchasePrice'] as num?) ?? 0),
+    );
+    final availableCategories = <String>{};
+    for (final asset in allAssets) {
+      availableCategories.addAll(_assetCategories(asset));
+      final customCategory = (asset['customCategory'] as String?)?.trim();
+      if (customCategory?.isNotEmpty == true) {
+        availableCategories.add(customCategory!);
+      }
+    }
+    final sortedCategories = availableCategories.toList()
+      ..sort(
+        (first, second) => first.toLowerCase().compareTo(second.toLowerCase()),
+      );
+    final filteredAssets = allAssets.where((asset) {
+      final itemCategories = _assetCategories(asset);
+      final queryMatches =
+          _assetSearchQuery.isEmpty ||
+          <Object?>[
+                asset['name'],
+                asset['origin'],
+                asset['roomLocation'],
+                _assetLocationName(asset),
+                asset['responsiblePerson'],
+                ...itemCategories,
+                asset['customCategory'],
+              ]
+              .whereType<String>()
+              .join(' ')
+              .toLowerCase()
+              .contains(_assetSearchQuery);
+      final categoryMatches =
+          _assetCategoryFilter == null ||
+          itemCategories.contains(_assetCategoryFilter) ||
+          asset['customCategory'] == _assetCategoryFilter;
+      final locationMatches =
+          _assetLocationFilter == null ||
+          asset['locationId'] == _assetLocationFilter;
+      return queryMatches && categoryMatches && locationMatches;
+    }).toList();
+
     return ListView(
       padding: EdgeInsets.symmetric(horizontal: isWide ? 28 : 16, vertical: 16),
       children: [
-        const Text(
-          'Inventario y Patrimonio del Hogar',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-        ),
-        const SizedBox(height: 14),
-        if (assets.isEmpty)
-          const Center(
-            child: Padding(
-              padding: EdgeInsets.all(40),
-              child: Text(
-                'No has registrado bienes aún. Presiona + para agregar uno.',
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Patrimonio',
+                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+                  ),
+                  Text(
+                    '${allAssets.length} ${allAssets.length == 1 ? 'bien registrado' : 'bienes registrados'}',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
             ),
-          )
-        else
-          ...assets.map(
-            (a) => Card(
-              margin: const EdgeInsets.only(bottom: 12),
-              child: ListTile(
-                onTap: () => _showEntityAttachments(
-                  'ASSET',
-                  a['id'] as int,
-                  'Archivos de ${a['name']}',
+            IconButton(
+              tooltip: 'Gestionar ubicaciones',
+              onPressed: _showAssetLocationsDialog,
+              icon: const Icon(Icons.location_on_outlined),
+            ),
+            IconButton(
+              tooltip: 'Importar CSV de Notion',
+              onPressed: _importNotionAssetsCsv,
+              icon: const Icon(Icons.upload_file_outlined),
+            ),
+            const SizedBox(width: 4),
+            FilledButton.tonalIcon(
+              onPressed: () => _showAssetDialog(),
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('Agregar'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        Card(
+          color: AppColors.pastelSky.withOpacity(0.14),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: AppColors.pastelSky.withOpacity(0.22),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Icon(
+                        Icons.account_balance_wallet_outlined,
+                        color: AppColors.pastelSky,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Valor estimado actual',
+                            style: TextStyle(
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onSurfaceVariant,
+                              fontSize: 13,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _format(totalValue),
+                            style: const TextStyle(
+                              fontSize: 26,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-                leading: CircleAvatar(
-                  backgroundColor: AppColors.pastelSky.withOpacity(0.2),
-                  child: Icon(
-                    _assetIcon(Map<String, dynamic>.from(a as Map)),
-                    color: AppColors.pastelSky,
+                const SizedBox(height: 16),
+                Divider(color: AppColors.pastelSky.withOpacity(0.3), height: 1),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 20,
+                  runSpacing: 8,
+                  children: [
+                    _assetSummaryValue(
+                      'Costo de compra',
+                      _format(totalPurchasePrice),
+                    ),
+                    _assetSummaryValue('Bienes', allAssets.length.toString()),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (allAssets.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          AssetQuickOverviewCard(
+            assets: filteredAssets,
+            onViewAnalysis: () => _openFinancialCharts(
+              showAssets: true,
+              initialAssetCategory: _assetCategoryFilter,
+              initialAssetLocationId: _assetLocationFilter,
+            ),
+          ),
+        ],
+        const SizedBox(height: 16),
+        TextField(
+          controller: _assetSearchCtrl,
+          onChanged: (value) =>
+              setState(() => _assetSearchQuery = value.trim().toLowerCase()),
+          decoration: InputDecoration(
+            hintText: 'Buscar por nombre, categoría, origen o ubicación',
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: _assetSearchQuery.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: 'Limpiar búsqueda',
+                    onPressed: () {
+                      _assetSearchCtrl.clear();
+                      setState(() => _assetSearchQuery = '');
+                    },
+                    icon: const Icon(Icons.close),
+                  ),
+            filled: true,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(16),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        if (sortedCategories.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: const Text('Todas'),
+                    selected: _assetCategoryFilter == null,
+                    onSelected: (_) =>
+                        setState(() => _assetCategoryFilter = null),
                   ),
                 ),
-                title: Row(
-                  children: [
-                    Text(
-                      a['name'],
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                ...sortedCategories.map(
+                  (category) => Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(category),
+                      selected: _assetCategoryFilter == category,
+                      onSelected: (selected) => setState(
+                        () => _assetCategoryFilter = selected ? category : null,
+                      ),
                     ),
-                    if (a['isShared'] == true) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppColors.pastelLavender.withOpacity(0.2),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: const Text(
-                          'Casa',
-                          style: TextStyle(
-                            fontSize: 10,
-                            color: AppColors.pastelLavender,
-                            fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (assetLocations.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: const Text('Todas las ubicaciones'),
+                    selected: _assetLocationFilter == null,
+                    onSelected: (_) =>
+                        setState(() => _assetLocationFilter = null),
+                  ),
+                ),
+                ...assetLocations.map((rawLocation) {
+                  final location = Map<String, dynamic>.from(
+                    rawLocation as Map,
+                  );
+                  final id = location['id'] as int;
+                  final count = allAssets
+                      .where((asset) => asset['locationId'] == id)
+                      .length;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text('${location['name']} · $count'),
+                      selected: _assetLocationFilter == id,
+                      onSelected: (selected) => setState(
+                        () => _assetLocationFilter = selected ? id : null,
+                      ),
+                    ),
+                  );
+                }),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
+        if (allAssets.isEmpty)
+          _assetEmptyState(
+            title: 'Tu inventario empieza aquí',
+            message:
+                'Agrega bienes uno por uno o importa tu lista desde un archivo CSV.',
+          )
+        else if (filteredAssets.isEmpty)
+          _assetEmptyState(
+            title: 'No encontramos bienes',
+            message: 'Prueba con otro nombre o cambia el filtro de categoría.',
+          )
+        else
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final columns = constraints.maxWidth >= 1000
+                  ? 3
+                  : constraints.maxWidth >= 640
+                  ? 2
+                  : 1;
+              return GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: filteredAssets.length,
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: columns,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 12,
+                  mainAxisExtent: 254,
+                ),
+                itemBuilder: (context, index) =>
+                    _buildAssetCard(filteredAssets[index]),
+              );
+            },
+          ),
+      ],
+    );
+  }
+
+  Widget _assetSummaryValue(String label, String value) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            fontSize: 12,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(value, style: const TextStyle(fontWeight: FontWeight.w700)),
+      ],
+    );
+  }
+
+  Widget _assetEmptyState({required String title, required String message}) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+        child: Column(
+          children: [
+            const Icon(
+              Icons.inventory_2_outlined,
+              size: 42,
+              color: AppColors.pastelSky,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              title,
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Text(message, textAlign: TextAlign.center),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAssetCard(Map<String, dynamic> asset) {
+    final categories = _assetCategories(
+      asset,
+    ).where((category) => category != asset['customCategory']).toList();
+    final customCategory = (asset['customCategory'] as String?)?.trim();
+    if (customCategory?.isNotEmpty == true &&
+        !categories.contains(customCategory)) {
+      categories.add(customCategory!);
+    }
+    final isShared = asset['isShared'] == 1 || asset['isShared'] == true;
+    final purchaseDate = asset['purchaseDate'] as String?;
+    final roomLocation = (asset['roomLocation'] as String?)?.trim();
+    final origin = (asset['origin'] as String?)?.trim();
+
+    return Card(
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => _showAssetDetails(asset),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  CircleAvatar(
+                    backgroundColor: AppColors.pastelSky.withOpacity(0.18),
+                    foregroundColor: AppColors.pastelSky,
+                    child: _assetCategoryIcon(
+                      asset,
+                      size: 23,
+                      color: AppColors.pastelSky,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          asset['name'] as String? ?? 'Bien sin nombre',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 15,
                           ),
+                        ),
+                        if (isShared)
+                          const Text(
+                            'Compartido en el hogar',
+                            style: TextStyle(
+                              color: AppColors.pastelLavender,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  PopupMenuButton<String>(
+                    tooltip: 'Acciones del bien',
+                    onSelected: (action) {
+                      switch (action) {
+                        case 'edit':
+                          _showAssetDialog(assetToEdit: asset);
+                          break;
+                        case 'attachments':
+                          _showEntityAttachments(
+                            'ASSET',
+                            asset['id'] as int,
+                            'Archivos de ${asset['name']}',
+                          );
+                          break;
+                        case 'delete':
+                          _confirmDeleteAsset(asset);
+                          break;
+                      }
+                    },
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(
+                        value: 'edit',
+                        child: ListTile(
+                          dense: true,
+                          leading: Icon(Icons.edit_outlined),
+                          title: Text('Editar'),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'attachments',
+                        child: ListTile(
+                          dense: true,
+                          leading: Icon(Icons.attach_file),
+                          title: Text('Archivos'),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'delete',
+                        child: ListTile(
+                          dense: true,
+                          leading: Icon(Icons.delete_outline),
+                          title: Text('Eliminar'),
                         ),
                       ),
                     ],
-                  ],
-                ),
-                subtitle: Text(
-                  '${_assetCategories(Map<String, dynamic>.from(a as Map)).where((category) => category != a['customCategory']).join(', ')}${(a['customCategory'] as String?)?.isNotEmpty == true ? ' • ${a['customCategory']}' : ''} • Ubicación: ${a['roomLocation'] ?? 'Sin especificar'}',
-                ),
-                trailing: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      _format(a['currentEstimatedValue']),
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.pastelSage,
-                        fontSize: 14,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  ...categories
+                      .take(3)
+                      .map((category) => _assetCategoryTag(category)),
+                  if (categories.length > 3)
+                    _assetCategoryTag('+${categories.length - 3}'),
+                ],
+              ),
+              const Spacer(),
+              Row(
+                children: [
+                  Expanded(
+                    child: _assetPrice(
+                      'VALOR ACTUAL',
+                      asset['currentEstimatedValue'],
+                      highlight: true,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _assetPrice(
+                      'PRECIO DE COMPRA',
+                      asset['purchasePrice'],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 12,
+                runSpacing: 5,
+                children: [
+                  if (roomLocation?.isNotEmpty == true)
+                    _assetDetail(Icons.room_outlined, roomLocation!),
+                  _assetDetail(
+                    Icons.location_on_outlined,
+                    _assetLocationName(asset),
+                  ),
+                  if (asset['locationStatus'] != null &&
+                      asset['locationStatus'] != 'AT_LOCATION')
+                    _assetDetail(
+                      Icons.local_shipping_outlined,
+                      _assetLocationStatusLabel(
+                        asset['locationStatus'] as String?,
                       ),
                     ),
-                    if (a['warrantyExpirationDate'] != null)
-                      Text(
-                        'Garantía: ${a['warrantyExpirationDate']}',
-                        style: const TextStyle(
-                          fontSize: 10,
-                          color: Colors.grey,
+                  if (origin?.isNotEmpty == true)
+                    _assetDetail(Icons.storefront_outlined, origin!),
+                  if (purchaseDate?.isNotEmpty == true)
+                    _assetDetail(
+                      Icons.calendar_month_outlined,
+                      _formatTransactionDate(purchaseDate!),
+                    ),
+                  if ((asset['warrantyExpirationDate'] as String?)
+                          ?.isNotEmpty ==
+                      true)
+                    _assetDetail(
+                      Icons.verified_user_outlined,
+                      'Garantía ${_formatTransactionDate(asset['warrantyExpirationDate'])}',
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showAssetDetails(Map<String, dynamic> asset) {
+    final categories = _assetCategories(
+      asset,
+    ).where((category) => category != asset['customCategory']).toList();
+    final customCategory = (asset['customCategory'] as String?)?.trim();
+    if (customCategory?.isNotEmpty == true &&
+        !categories.contains(customCategory)) {
+      categories.add(customCategory!);
+    }
+    final purchaseDate = asset['purchaseDate'] as String?;
+    final warrantyDate = asset['warrantyExpirationDate'] as String?;
+    final isShared = asset['isShared'] == 1 || asset['isShared'] == true;
+    final assetName = asset['name'] as String? ?? 'Bien sin nombre';
+    final assetId = asset['id'] as int;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        child: Align(
+          alignment: Alignment.bottomCenter,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: 600,
+              maxHeight: MediaQuery.of(ctx).size.height * 0.88,
+            ),
+            child: Material(
+              color: Theme.of(ctx).cardColor,
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(24),
+              ),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(22, 24, 22, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        CircleAvatar(
+                          radius: 25,
+                          backgroundColor: AppColors.pastelSky.withOpacity(
+                            0.18,
+                          ),
+                          foregroundColor: AppColors.pastelSky,
+                          child: _assetCategoryIcon(
+                            asset,
+                            size: 25,
+                            color: AppColors.pastelSky,
+                          ),
                         ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                assetName,
+                                style: Theme.of(ctx).textTheme.titleLarge
+                                    ?.copyWith(fontWeight: FontWeight.w800),
+                              ),
+                              if (isShared)
+                                const Padding(
+                                  padding: EdgeInsets.only(top: 4),
+                                  child: Text(
+                                    'Compartido en el hogar',
+                                    style: TextStyle(
+                                      color: AppColors.pastelLavender,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Cerrar detalle',
+                          onPressed: () => Navigator.pop(ctx),
+                          icon: const Icon(Icons.close),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 22),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _assetValuePanel(
+                            context: ctx,
+                            label: 'VALOR ESTIMADO ACTUAL',
+                            value: asset['currentEstimatedValue'],
+                            highlighted: true,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: _assetValuePanel(
+                            context: ctx,
+                            label: 'PRECIO DE COMPRA',
+                            value: asset['purchasePrice'],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 22),
+                    Text(
+                      'Categorías',
+                      style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
                       ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: categories.map(_assetCategoryTag).toList(),
+                    ),
+                    const SizedBox(height: 18),
+                    _transactionDetailRow(
+                      'Vivienda o ubicación',
+                      _assetLocationName(asset),
+                    ),
+                    _transactionDetailRow(
+                      'Ambiente',
+                      (asset['roomLocation'] as String?)?.trim().isNotEmpty ==
+                              true
+                          ? asset['roomLocation']
+                          : 'No especificado',
+                    ),
+                    _transactionDetailRow(
+                      'Situación',
+                      _assetLocationStatusLabel(
+                        asset['locationStatus'] as String?,
+                      ),
+                    ),
+                    if ((asset['responsiblePerson'] as String?)
+                            ?.trim()
+                            .isNotEmpty ==
+                        true)
+                      _transactionDetailRow(
+                        'Encargado',
+                        asset['responsiblePerson'],
+                      ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _showAssetDialog(assetToEdit: asset);
+                        },
+                        icon: const Icon(Icons.drive_file_move_outlined),
+                        label: const Text('Cambiar ubicación o situación'),
+                      ),
+                    ),
+                    _transactionDetailRow(
+                      'Origen',
+                      (asset['origin'] as String?)?.trim().isNotEmpty == true
+                          ? asset['origin']
+                          : 'Sin especificar',
+                    ),
+                    _transactionDetailRow(
+                      'Fecha de compra',
+                      purchaseDate?.isNotEmpty == true
+                          ? _formatTransactionDate(purchaseDate!)
+                          : 'No registrada',
+                    ),
+                    _transactionDetailRow(
+                      'Garantía',
+                      warrantyDate?.isNotEmpty == true
+                          ? _formatTransactionDate(warrantyDate!)
+                          : 'No registrada',
+                    ),
+                    _transactionDetailRow(
+                      'Bien compartido',
+                      isShared ? 'Sí' : 'No',
+                    ),
+                    const SizedBox(height: 18),
+                    Text(
+                      'Últimos movimientos',
+                      style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    FutureBuilder<List<Map<String, dynamic>>>(
+                      future: LocalDbService.getLocalAssetMovements(assetId),
+                      builder: (context, snapshot) {
+                        if (snapshot.hasError) {
+                          return Text(
+                            'No se pudo cargar el historial: ${snapshot.error}',
+                          );
+                        }
+                        if (!snapshot.hasData) {
+                          return const LinearProgressIndicator();
+                        }
+                        final movements = snapshot.data!;
+                        if (movements.isEmpty) {
+                          return const Text(
+                            'Aún no hay movimientos registrados.',
+                          );
+                        }
+                        return Column(
+                          children: movements.take(4).map((movement) {
+                            final from =
+                                movement['fromLocationName'] as String?;
+                            final to = movement['toLocationName'] as String?;
+                            final fromRoom =
+                                movement['fromRoomLocation'] as String?;
+                            final toRoom =
+                                movement['toRoomLocation'] as String?;
+                            final destination = [
+                              to ?? 'Ubicación eliminada',
+                              if (toRoom?.trim().isNotEmpty == true) toRoom,
+                            ].join(' · ');
+                            final origin = from == null
+                                ? 'Registro inicial'
+                                : [
+                                    from,
+                                    if (fromRoom?.trim().isNotEmpty == true)
+                                      fromRoom,
+                                  ].join(' · ');
+                            return ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: const Icon(Icons.swap_horiz),
+                              title: Text('$origin → $destination'),
+                              subtitle: Text(
+                                '${_formatTransactionDate(movement['movedAt'])} · '
+                                '${_assetLocationStatusLabel(movement['toStatus'] as String?)}'
+                                '${(movement['toResponsiblePerson'] as String?)?.trim().isNotEmpty == true ? ' · ${movement['toResponsiblePerson']}' : ''}',
+                              ),
+                            );
+                          }).toList(),
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 18),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _showEntityAttachments(
+                            'ASSET',
+                            assetId,
+                            'Archivos de $assetName',
+                          );
+                        },
+                        icon: const Icon(Icons.attach_file),
+                        label: const Text('Ver fotos y documentos'),
+                      ),
+                    ),
                   ],
                 ),
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _assetValuePanel({
+    required BuildContext context,
+    required String label,
+    required num? value,
+    bool highlighted = false,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: highlighted
+            ? AppColors.pastelSage.withOpacity(0.12)
+            : Theme.of(
+                context,
+              ).colorScheme.surfaceContainerHighest.withOpacity(0.45),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 10,
+              letterSpacing: 0.4,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _format(value ?? 0),
+            style: TextStyle(
+              color: highlighted ? AppColors.pastelSage : null,
+              fontSize: 18,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _assetCategoryTag(String label) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: AppColors.pastelSky.withOpacity(0.13),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(label, style: const TextStyle(fontSize: 11)),
+    );
+  }
+
+  Widget _assetPrice(String label, num? value, {bool highlight = false}) {
+    return Column(
+      crossAxisAlignment: highlight
+          ? CrossAxisAlignment.start
+          : CrossAxisAlignment.end,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            fontSize: 9,
+            letterSpacing: 0.4,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          _format(value ?? 0),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: highlight ? AppColors.pastelSage : null,
+            fontSize: 15,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
       ],
     );
+  }
+
+  Widget _assetDetail(IconData icon, String label) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(
+          icon,
+          size: 13,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+        const SizedBox(width: 4),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 130),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              fontSize: 11,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _confirmDeleteAsset(Map<String, dynamic> asset) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Eliminar bien'),
+        content: Text(
+          '¿Eliminar "${asset['name']}" del patrimonio? Esta acción no se puede deshacer.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: AppColors.pastelCoral,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    late final ({bool deleted, List<String> attachmentPaths}) result;
+    try {
+      result = await LocalDbService.deleteLocalAsset(asset['id'] as int);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo eliminar el bien: $error')),
+      );
+      return;
+    }
+    if (!result.deleted) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('El bien ya no está en el inventario.')),
+      );
+      return;
+    }
+    await loadLocalData();
+    try {
+      await AttachmentService.deletePersistedFiles(result.attachmentPaths);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Bien eliminado del patrimonio.')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'El bien se eliminó, pero no se pudieron borrar todos sus archivos: $error',
+          ),
+        ),
+      );
+    }
   }
 
   List<String> _assetCategories(Map<String, dynamic> asset) {
@@ -2525,25 +3470,6 @@ class _MainScreenState extends State<MainScreen> {
       if (decoded is List && decoded.isNotEmpty) return decoded.cast<String>();
     }
     return [asset['category'] as String? ?? 'Otros bienes'];
-  }
-
-  IconData _assetIcon(Map<String, dynamic> asset) {
-    final room = (asset['roomLocation'] as String? ?? '').toLowerCase();
-    if (room.contains('dormitorio') || room.contains('habitación')) {
-      return Icons.bed_outlined;
-    }
-    if (room.contains('cocina')) return Icons.kitchen_outlined;
-    if (room.contains('baño')) return Icons.bathtub_outlined;
-    if (room.contains('sala')) return Icons.weekend_outlined;
-
-    final categories =
-        '${_assetCategories(asset).join(' ')} ${asset['customCategory'] ?? ''}'
-            .toLowerCase();
-    if (categories.contains('electrodoméstico')) return Icons.kitchen_outlined;
-    if (categories.contains('tecnología')) return Icons.devices_outlined;
-    if (categories.contains('vehículo')) return Icons.directions_car_outlined;
-    if (categories.contains('mueble')) return Icons.chair_outlined;
-    return Icons.home_work_outlined;
   }
 
   // =========================================================================
@@ -12270,18 +13196,544 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   // 3. DIÁLOGO CREAR BIEN / PATRIMONIO
-  void _showAssetDialog() {
-    final nameCtrl = TextEditingController();
-    final priceCtrl = TextEditingController();
-    final roomCtrl = TextEditingController(text: 'Sala');
-    final allCategories = categories;
-    final assetCats = allCategories.where((c) => c['type'] == 'ASSET').toList();
+  void _showAssetLocationsDialog() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(sheetContext).size.height * 0.75,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Ubicaciones del hogar',
+                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Casa, departamento u otras viviendas donde están tus bienes.',
+                    style: TextStyle(
+                      color: Theme.of(
+                        sheetContext,
+                      ).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: FilledButton.tonalIcon(
+                      onPressed: () async {
+                        await _editAssetLocation();
+                        if (!sheetContext.mounted) return;
+                        setSheetState(() {});
+                      },
+                      icon: const Icon(Icons.add),
+                      label: const Text('Agregar ubicación'),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: assetLocations.map((rawLocation) {
+                        final location = Map<String, dynamic>.from(
+                          rawLocation as Map,
+                        );
+                        final id = location['id'] as int;
+                        final count = assets
+                            .where((asset) => asset['locationId'] == id)
+                            .length;
+                        return ListTile(
+                          leading: Icon(
+                            location['type'] == 'OTHER'
+                                ? Icons.house_siding_outlined
+                                : Icons.home_outlined,
+                          ),
+                          title: Text(location['name'] as String),
+                          subtitle: Text(
+                            '${location['type'] == 'OTHER' ? 'Otra vivienda' : 'Residencia'} · $count ${count == 1 ? 'bien' : 'bienes'}',
+                          ),
+                          trailing: Wrap(
+                            children: [
+                              IconButton(
+                                tooltip: 'Editar ubicación',
+                                onPressed: () async {
+                                  await _editAssetLocation(location: location);
+                                  if (!sheetContext.mounted) return;
+                                  setSheetState(() {});
+                                },
+                                icon: const Icon(Icons.edit_outlined),
+                              ),
+                              IconButton(
+                                tooltip: 'Gestionar ambientes',
+                                onPressed: () async {
+                                  await _showAssetRoomsDialog(location);
+                                  if (!sheetContext.mounted) return;
+                                  setSheetState(() {});
+                                },
+                                icon: const Icon(Icons.meeting_room_outlined),
+                              ),
+                              IconButton(
+                                tooltip: 'Eliminar ubicación',
+                                onPressed: () async {
+                                  final confirmed = await showDialog<bool>(
+                                    context: sheetContext,
+                                    builder: (dialogContext) => AlertDialog(
+                                      title: const Text('Eliminar ubicación'),
+                                      content: Text(
+                                        '¿Eliminar "${location['name']}"? Solo se puede eliminar si ningún bien ni movimiento la utiliza.',
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(
+                                            dialogContext,
+                                            false,
+                                          ),
+                                          child: const Text('Cancelar'),
+                                        ),
+                                        FilledButton(
+                                          onPressed: () => Navigator.pop(
+                                            dialogContext,
+                                            true,
+                                          ),
+                                          child: const Text('Eliminar'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  if (confirmed != true) return;
+                                  final deleted =
+                                      await LocalDbService.deleteLocalAssetLocation(
+                                        id,
+                                      );
+                                  if (!sheetContext.mounted) return;
+                                  if (!deleted) {
+                                    ScaffoldMessenger.of(
+                                      sheetContext,
+                                    ).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'No se puede eliminar: todavía hay bienes o movimientos asociados.',
+                                        ),
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  await loadLocalData();
+                                  if (!sheetContext.mounted) return;
+                                  setSheetState(() {});
+                                },
+                                icon: const Icon(Icons.delete_outline),
+                              ),
+                            ],
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
+  Future<void> _showAssetRoomsDialog(Map<String, dynamic> location) async {
+    final locationId = location['id'] as int;
+    final locationName = location['name'] as String;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) {
+          final rooms = assetRooms
+              .map((room) => Map<String, dynamic>.from(room as Map))
+              .where((room) => room['locationId'] == locationId)
+              .toList();
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(sheetContext).size.height * 0.75,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Ambientes de $locationName',
+                      style: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Elige nombres existentes al asignar bienes o agrega tus propios ambientes.',
+                      style: TextStyle(
+                        color: Theme.of(
+                          sheetContext,
+                        ).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: FilledButton.tonalIcon(
+                        onPressed: () async {
+                          await _editAssetRoom(locationId: locationId);
+                          if (!sheetContext.mounted) return;
+                          setSheetState(() {});
+                        },
+                        icon: const Icon(Icons.add),
+                        label: const Text('Agregar ambiente'),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Flexible(
+                      child: ListView(
+                        shrinkWrap: true,
+                        children: rooms.map((room) {
+                          return ListTile(
+                            leading: const Icon(Icons.meeting_room_outlined),
+                            title: Text(room['name'] as String),
+                            trailing: Wrap(
+                              children: [
+                                IconButton(
+                                  tooltip: 'Editar ambiente',
+                                  onPressed: () async {
+                                    await _editAssetRoom(
+                                      locationId: locationId,
+                                      room: room,
+                                    );
+                                    if (!sheetContext.mounted) return;
+                                    setSheetState(() {});
+                                  },
+                                  icon: const Icon(Icons.edit_outlined),
+                                ),
+                                IconButton(
+                                  tooltip: 'Eliminar ambiente',
+                                  onPressed: () async {
+                                    final confirmed = await showDialog<bool>(
+                                      context: sheetContext,
+                                      builder: (dialogContext) => AlertDialog(
+                                        title: const Text('Eliminar ambiente'),
+                                        content: Text(
+                                          '¿Eliminar "${room['name']}" de $locationName?',
+                                        ),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () => Navigator.pop(
+                                              dialogContext,
+                                              false,
+                                            ),
+                                            child: const Text('Cancelar'),
+                                          ),
+                                          FilledButton(
+                                            onPressed: () => Navigator.pop(
+                                              dialogContext,
+                                              true,
+                                            ),
+                                            child: const Text('Eliminar'),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                    if (confirmed != true) return;
+                                    final deleted =
+                                        await LocalDbService.deleteLocalAssetRoom(
+                                          id: room['id'] as int,
+                                          locationId: locationId,
+                                        );
+                                    if (!sheetContext.mounted) return;
+                                    if (!deleted) {
+                                      ScaffoldMessenger.of(
+                                        sheetContext,
+                                      ).showSnackBar(
+                                        const SnackBar(
+                                          content: Text(
+                                            'No se puede eliminar: hay bienes asignados a este ambiente.',
+                                          ),
+                                        ),
+                                      );
+                                      return;
+                                    }
+                                    await loadLocalData();
+                                    if (!sheetContext.mounted) return;
+                                    setSheetState(() {});
+                                  },
+                                  icon: const Icon(Icons.delete_outline),
+                                ),
+                              ],
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _editAssetRoom({
+    required int locationId,
+    Map<String, dynamic>? room,
+  }) async {
+    final nameCtrl = TextEditingController(
+      text: room?['name'] as String? ?? '',
+    );
+    try {
+      final saved = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(room == null ? 'Nuevo ambiente' : 'Editar ambiente'),
+          content: SizedBox(
+            width: 400,
+            child: TextField(
+              controller: nameCtrl,
+              autofocus: true,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                labelText: 'Nombre del ambiente',
+                hintText: 'Ej. Dormitorio principal',
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (nameCtrl.text.trim().isEmpty) {
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(
+                    const SnackBar(
+                      content: Text('Escribe un nombre para el ambiente.'),
+                    ),
+                  );
+                  return;
+                }
+                try {
+                  await LocalDbService.saveLocalAssetRoom(
+                    id: room?['id'] as int?,
+                    locationId: locationId,
+                    name: nameCtrl.text,
+                  );
+                  if (dialogContext.mounted) {
+                    Navigator.pop(dialogContext, true);
+                  }
+                } catch (error) {
+                  if (!dialogContext.mounted) return;
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(
+                    SnackBar(
+                      content: Text('No se pudo guardar el ambiente: $error'),
+                    ),
+                  );
+                }
+              },
+              child: const Text('Guardar'),
+            ),
+          ],
+        ),
+      );
+      if (saved == true && mounted) await loadLocalData();
+    } finally {
+      nameCtrl.dispose();
+    }
+  }
+
+  Future<void> _editAssetLocation({Map<String, dynamic>? location}) async {
+    final nameCtrl = TextEditingController(
+      text: location?['name'] as String? ?? '',
+    );
+    var type = location?['type'] as String? ?? 'RESIDENCE';
+    try {
+      final saved = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (dialogContext, setDialogState) => AlertDialog(
+            title: Text(
+              location == null ? 'Nueva ubicación' : 'Editar ubicación',
+            ),
+            content: SizedBox(
+              width: 400,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    autofocus: true,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: const InputDecoration(
+                      labelText: 'Nombre',
+                      hintText: 'Ej. Departamento, Casa de Ana',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    initialValue: type,
+                    decoration: const InputDecoration(labelText: 'Tipo'),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'RESIDENCE',
+                        child: Text('Residencia'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'OTHER',
+                        child: Text('Otra vivienda'),
+                      ),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) setDialogState(() => type = value);
+                    },
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('Cancelar'),
+              ),
+              FilledButton(
+                onPressed: () async {
+                  if (nameCtrl.text.trim().isEmpty) {
+                    ScaffoldMessenger.of(dialogContext).showSnackBar(
+                      const SnackBar(
+                        content: Text('Escribe un nombre para la ubicación.'),
+                      ),
+                    );
+                    return;
+                  }
+                  try {
+                    await LocalDbService.saveLocalAssetLocation(
+                      id: location?['id'] as int?,
+                      name: nameCtrl.text,
+                      type: type,
+                    );
+                    if (dialogContext.mounted) {
+                      Navigator.pop(dialogContext, true);
+                    }
+                  } catch (error) {
+                    if (!dialogContext.mounted) return;
+                    ScaffoldMessenger.of(dialogContext).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          'No se pudo guardar la ubicación: $error',
+                        ),
+                      ),
+                    );
+                  }
+                },
+                child: const Text('Guardar'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (saved == true && mounted) await loadLocalData();
+    } finally {
+      nameCtrl.dispose();
+    }
+  }
+
+  void _showAssetDialog({Map<String, dynamic>? assetToEdit}) {
+    final isEditing = assetToEdit != null;
+    final nameCtrl = TextEditingController(
+      text: assetToEdit?['name'] as String? ?? '',
+    );
+    final purchasePriceCtrl = TextEditingController(
+      text: assetToEdit?['purchasePrice']?.toString() ?? '',
+    );
+    final estimatedValueCtrl = TextEditingController(
+      text: assetToEdit?['currentEstimatedValue']?.toString() ?? '',
+    );
+    var selectedRoomLocation = assetToEdit?['roomLocation'] as String?;
+    final responsiblePersonCtrl = TextEditingController(
+      text: assetToEdit?['responsiblePerson'] as String? ?? '',
+    );
+    final existingLocationId = assetToEdit?['locationId'] as int?;
+    var selectedLocationId =
+        assetLocations.any(
+          (rawLocation) => (rawLocation as Map)['id'] == existingLocationId,
+        )
+        ? existingLocationId
+        : assetLocations.isEmpty
+        ? null
+        : (assetLocations.first as Map)['id'] as int;
+    var locationStatus =
+        assetToEdit?['locationStatus'] as String? ?? 'AT_LOCATION';
+    final originCtrl = TextEditingController(
+      text: assetToEdit?['origin'] as String? ?? '',
+    );
+    final customCategoryCtrl = TextEditingController(
+      text: assetToEdit?['customCategory'] as String? ?? '',
+    );
+    DateTime? purchaseDate = DateTime.tryParse(
+      assetToEdit?['purchaseDate'] as String? ?? '',
+    );
+    DateTime? warrantyDate = DateTime.tryParse(
+      assetToEdit?['warrantyExpirationDate'] as String? ?? '',
+    );
+    final purchaseDateCtrl = TextEditingController(
+      text: purchaseDate == null
+          ? ''
+          : DateFormat('dd/MM/yyyy').format(purchaseDate),
+    );
+    final warrantyDateCtrl = TextEditingController(
+      text: warrantyDate == null
+          ? ''
+          : DateFormat('dd/MM/yyyy').format(warrantyDate),
+    );
+
+    final availableCategories =
+        <String>{
+          for (final category in categories)
+            if (category['type'] == 'ASSET') category['name'] as String,
+          for (final rawAsset in assets)
+            ..._assetCategories(Map<String, dynamic>.from(rawAsset as Map)),
+        }.toList()..sort(
+          (first, second) =>
+              first.toLowerCase().compareTo(second.toLowerCase()),
+        );
+    String? defaultAssetCategory;
+    for (final category in categories) {
+      if (category['type'] == 'ASSET') {
+        defaultAssetCategory = category['name'] as String;
+        break;
+      }
+    }
+    final customCategory = assetToEdit?['customCategory'] as String? ?? '';
     final selectedCategories = <String>{
-      if (assetCats.isNotEmpty) assetCats.first['name'] as String,
+      if (isEditing)
+        ..._assetCategories(
+          assetToEdit,
+        ).where((category) => category != customCategory)
+      else if (defaultAssetCategory != null)
+        defaultAssetCategory
+      else if (availableCategories.isNotEmpty)
+        availableCategories.first,
     };
-    final customCategoryCtrl = TextEditingController();
-    bool isShared = initialData?['household'] != null;
+    bool isShared = isEditing
+        ? assetToEdit['isShared'] == 1 || assetToEdit['isShared'] == true
+        : initialData?['household'] != null;
+    var currentValueEdited = isEditing;
     final pendingAttachments = <LocalAttachmentFile>[];
 
     showModalBottomSheet(
@@ -12291,7 +13743,7 @@ class _MainScreenState extends State<MainScreen> {
       builder: (ctx) => Align(
         alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 550),
+          constraints: const BoxConstraints(maxWidth: 600),
           child: Material(
             color: Theme.of(ctx).cardColor,
             borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
@@ -12303,194 +13755,533 @@ class _MainScreenState extends State<MainScreen> {
                 bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
               ),
               child: StatefulBuilder(
-                builder: (ctx, setM) => Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Registrar Bien o Patrimonio',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 18,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: nameCtrl,
-                      decoration: const InputDecoration(
-                        labelText:
-                            'Nombre del bien (Ej: Cama King, Smart TV 55)',
-                        prefixIcon: Icon(Icons.inventory_2_outlined),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: priceCtrl,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        labelText: 'Valor Estimado Actual (S/)',
-                        prefixIcon: Icon(Icons.attach_money),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: roomCtrl,
-                      decoration: const InputDecoration(
-                        labelText:
-                            'Habitación / Ubicación (Ej: Dormitorio, Sala)',
-                        prefixIcon: Icon(Icons.room_preferences_outlined),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        'Tipos de bien (puedes elegir varios)',
-                        style: TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      children: assetCats.map((category) {
-                        final name = category['name'] as String;
-                        return FilterChip(
-                          label: Text(name),
-                          selected: selectedCategories.contains(name),
-                          onSelected: (selected) => setM(() {
-                            if (selected) {
-                              selectedCategories.add(name);
-                            } else {
-                              selectedCategories.remove(name);
-                            }
-                          }),
-                        );
-                      }).toList(),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: customCategoryCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Otra categoría (opcional)',
-                        prefixIcon: Icon(Icons.add_box_outlined),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    if (initialData?['household'] != null)
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text(
-                          '👥 Bien compartido del Hogar',
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
+                builder: (ctx, setM) => ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.of(ctx).size.height * 0.9,
+                  ),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          isEditing ? 'Editar bien' : 'Nuevo bien',
+                          style: const TextStyle(
+                            fontSize: 21,
+                            fontWeight: FontWeight.w800,
                           ),
                         ),
-                        value: isShared,
-                        activeColor: AppColors.pastelSage,
-                        onChanged: (v) => setM(() => isShared = v),
-                      ),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        final selected =
-                            await showModalBottomSheet<
-                              List<LocalAttachmentFile>
-                            >(
-                              context: ctx,
-                              builder: (sheetCtx) => SafeArea(
-                                child: Wrap(
-                                  children: [
-                                    ListTile(
-                                      leading: const Icon(
-                                        Icons.camera_alt_outlined,
-                                      ),
-                                      title: const Text('Tomar foto'),
-                                      onTap: () async => Navigator.pop(
-                                        sheetCtx,
-                                        await AttachmentService.takePhoto(),
-                                      ),
+                        const SizedBox(height: 4),
+                        Text(
+                          isEditing
+                              ? 'Actualiza los datos de este registro.'
+                              : 'Registra el valor, la ubicación y otros detalles.',
+                          style: TextStyle(
+                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        TextField(
+                          controller: nameCtrl,
+                          textCapitalization: TextCapitalization.sentences,
+                          decoration: const InputDecoration(
+                            labelText: 'Nombre del bien',
+                            prefixIcon: Icon(Icons.inventory_2_outlined),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: purchasePriceCtrl,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
                                     ),
-                                    ListTile(
-                                      leading: const Icon(
-                                        Icons.upload_file_outlined,
-                                      ),
-                                      title: const Text(
-                                        'Elegir foto o documento',
-                                      ),
-                                      onTap: () async => Navigator.pop(
-                                        sheetCtx,
-                                        await AttachmentService.pickFiles(),
-                                      ),
+                                decoration: const InputDecoration(
+                                  labelText: 'Precio de compra (S/)',
+                                  prefixIcon: Icon(Icons.shopping_bag_outlined),
+                                ),
+                                onChanged: (value) {
+                                  if (!currentValueEdited) {
+                                    estimatedValueCtrl.text = value;
+                                  }
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: estimatedValueCtrl,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
                                     ),
-                                  ],
+                                decoration: const InputDecoration(
+                                  labelText: 'Valor actual (S/)',
+                                  prefixIcon: Icon(Icons.trending_up),
+                                ),
+                                onChanged: (_) => currentValueEdited = true,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: purchaseDateCtrl,
+                                readOnly: true,
+                                onTap: () async {
+                                  final selected = await showDatePicker(
+                                    context: ctx,
+                                    initialDate: purchaseDate ?? DateTime.now(),
+                                    firstDate: DateTime(1900),
+                                    lastDate: DateTime(2100),
+                                  );
+                                  if (selected == null) return;
+                                  setM(() {
+                                    purchaseDate = selected;
+                                    purchaseDateCtrl.text = DateFormat(
+                                      'dd/MM/yyyy',
+                                    ).format(selected);
+                                  });
+                                },
+                                decoration: InputDecoration(
+                                  labelText: 'Fecha de compra',
+                                  hintText: 'Opcional',
+                                  prefixIcon: const Icon(
+                                    Icons.calendar_month_outlined,
+                                  ),
+                                  suffixIcon: purchaseDate == null
+                                      ? null
+                                      : IconButton(
+                                          tooltip: 'Quitar fecha',
+                                          onPressed: () => setM(() {
+                                            purchaseDate = null;
+                                            purchaseDateCtrl.clear();
+                                          }),
+                                          icon: const Icon(Icons.close),
+                                        ),
                                 ),
                               ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: warrantyDateCtrl,
+                                readOnly: true,
+                                onTap: () async {
+                                  final selected = await showDatePicker(
+                                    context: ctx,
+                                    initialDate: warrantyDate ?? DateTime.now(),
+                                    firstDate: DateTime(1900),
+                                    lastDate: DateTime(2100),
+                                  );
+                                  if (selected == null) return;
+                                  setM(() {
+                                    warrantyDate = selected;
+                                    warrantyDateCtrl.text = DateFormat(
+                                      'dd/MM/yyyy',
+                                    ).format(selected);
+                                  });
+                                },
+                                decoration: InputDecoration(
+                                  labelText: 'Vence garantía',
+                                  hintText: 'Opcional',
+                                  prefixIcon: const Icon(
+                                    Icons.verified_user_outlined,
+                                  ),
+                                  suffixIcon: warrantyDate == null
+                                      ? null
+                                      : IconButton(
+                                          tooltip: 'Quitar garantía',
+                                          onPressed: () => setM(() {
+                                            warrantyDate = null;
+                                            warrantyDateCtrl.clear();
+                                          }),
+                                          icon: const Icon(Icons.close),
+                                        ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<int>(
+                          initialValue: selectedLocationId,
+                          decoration: const InputDecoration(
+                            labelText: 'Vivienda o ubicación',
+                            prefixIcon: Icon(Icons.location_on_outlined),
+                          ),
+                          items: assetLocations.map((rawLocation) {
+                            final location = Map<String, dynamic>.from(
+                              rawLocation as Map,
                             );
-                        if (selected != null)
-                          setM(() => pendingAttachments.addAll(selected));
-                      },
-                      icon: const Icon(Icons.attach_file),
-                      label: Text(
-                        pendingAttachments.isEmpty
-                            ? 'Adjuntar foto o documento'
-                            : '${pendingAttachments.length} archivo(s) seleccionado(s)',
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 48,
-                      child: ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: AppColors.pastelSage,
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
+                            return DropdownMenuItem<int>(
+                              value: location['id'] as int,
+                              child: Text(location['name'] as String),
+                            );
+                          }).toList(),
+                          onChanged: (value) => setM(() {
+                            if (value != selectedLocationId) {
+                              selectedRoomLocation = null;
+                            }
+                            selectedLocationId = value;
+                          }),
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String>(
+                          initialValue: locationStatus,
+                          decoration: const InputDecoration(
+                            labelText: 'Situación del bien',
+                            prefixIcon: Icon(Icons.inventory_2_outlined),
+                          ),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'AT_LOCATION',
+                              child: Text('En esta ubicación'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'STORED',
+                              child: Text('Guardado'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'IN_CUSTODY',
+                              child: Text('Encargado a otra persona'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'IN_TRANSIT',
+                              child: Text('En tránsito'),
+                            ),
+                          ],
+                          onChanged: (value) {
+                            if (value != null) {
+                              setM(() => locationStatus = value);
+                            }
+                          },
+                        ),
+                        if (locationStatus == 'IN_CUSTODY') ...[
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: responsiblePersonCtrl,
+                            textCapitalization: TextCapitalization.words,
+                            decoration: const InputDecoration(
+                              labelText: 'Persona encargada',
+                              hintText: 'Ej. Ana',
+                              prefixIcon: Icon(Icons.person_outline),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: DropdownButtonFormField<String>(
+                                initialValue: selectedRoomLocation,
+                                hint: const Text('Sin especificar'),
+                                decoration: const InputDecoration(
+                                  labelText: 'Ambiente o habitación',
+                                  prefixIcon: Icon(Icons.room_outlined),
+                                ),
+                                items:
+                                    _assetRoomNamesForLocation(
+                                          selectedLocationId,
+                                          preserve: selectedRoomLocation,
+                                        )
+                                        .map(
+                                          (name) => DropdownMenuItem<String>(
+                                            value: name,
+                                            child: Text(name),
+                                          ),
+                                        )
+                                        .toList(),
+                                onChanged: (value) =>
+                                    setM(() => selectedRoomLocation = value),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              tooltip: 'Gestionar ambientes',
+                              onPressed: selectedLocationId == null
+                                  ? null
+                                  : () async {
+                                      final location = _findAssetLocation(
+                                        selectedLocationId,
+                                      );
+                                      if (location == null) return;
+                                      await _showAssetRoomsDialog(location);
+                                      if (!ctx.mounted) return;
+                                      setM(() {});
+                                    },
+                              icon: const Icon(Icons.settings_outlined),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: originCtrl,
+                          textCapitalization: TextCapitalization.sentences,
+                          decoration: const InputDecoration(
+                            labelText: 'Origen o tienda',
+                            hintText: 'Opcional',
+                            prefixIcon: Icon(Icons.storefront_outlined),
                           ),
                         ),
-                        onPressed: () async {
-                          final p = double.tryParse(priceCtrl.text) ?? 0.0;
-                          if (nameCtrl.text.trim().isNotEmpty &&
-                              (selectedCategories.isNotEmpty ||
-                                  customCategoryCtrl.text.trim().isNotEmpty)) {
-                            final selectedCategory =
-                                selectedCategories.isNotEmpty
-                                ? selectedCategories.first
-                                : customCategoryCtrl.text.trim();
-                            final assetId =
-                                await LocalDbService.insertLocalAsset(
-                                  name: nameCtrl.text.trim(),
-                                  category: selectedCategory,
-                                  purchasePrice: p,
-                                  currentEstimatedValue: p,
-                                  roomLocation: roomCtrl.text.trim(),
-                                  categories: selectedCategories.toList(),
-                                  customCategory:
-                                      customCategoryCtrl.text.trim().isEmpty
-                                      ? null
-                                      : customCategoryCtrl.text.trim(),
-                                  isShared: isShared,
-                                );
-                            for (final file in pendingAttachments) {
-                              await LocalDbService.insertLocalAttachment(
-                                entityType: 'ASSET',
-                                entityId: assetId,
-                                filePath: file.filePath,
-                                fileName: file.fileName,
-                                mimeType: file.mimeType,
-                              );
-                            }
-                            Navigator.pop(ctx);
-                            await loadLocalData();
-                          }
-                        },
-                        child: const Text(
-                          'Guardar Bien',
-                          style: TextStyle(fontWeight: FontWeight.bold),
+                        const SizedBox(height: 16),
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                'Categorías',
+                                style: TextStyle(fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            Text(
+                              'Puedes elegir varias',
+                              style: TextStyle(
+                                color: Theme.of(
+                                  ctx,
+                                ).colorScheme.onSurfaceVariant,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
+                        const SizedBox(height: 8),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 128),
+                          child: SingleChildScrollView(
+                            child: Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              children: availableCategories.map((name) {
+                                return FilterChip(
+                                  label: Text(name),
+                                  selected: selectedCategories.contains(name),
+                                  onSelected: (selected) => setM(() {
+                                    if (selected) {
+                                      selectedCategories.add(name);
+                                    } else {
+                                      selectedCategories.remove(name);
+                                    }
+                                  }),
+                                );
+                              }).toList(),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: customCategoryCtrl,
+                          textCapitalization: TextCapitalization.sentences,
+                          decoration: const InputDecoration(
+                            labelText: 'Otra categoría',
+                            hintText: 'Opcional',
+                            prefixIcon: Icon(Icons.add_box_outlined),
+                          ),
+                        ),
+                        if (initialData?['household'] != null || isShared)
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Bien compartido en el hogar'),
+                            value: isShared,
+                            activeColor: AppColors.pastelSage,
+                            onChanged: (value) => setM(() => isShared = value),
+                          ),
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final selected =
+                                await showModalBottomSheet<
+                                  List<LocalAttachmentFile>
+                                >(
+                                  context: ctx,
+                                  builder: (sheetContext) => SafeArea(
+                                    child: Wrap(
+                                      children: [
+                                        ListTile(
+                                          leading: const Icon(
+                                            Icons.camera_alt_outlined,
+                                          ),
+                                          title: const Text('Tomar foto'),
+                                          onTap: () async => Navigator.pop(
+                                            sheetContext,
+                                            await AttachmentService.takePhoto(),
+                                          ),
+                                        ),
+                                        ListTile(
+                                          leading: const Icon(
+                                            Icons.upload_file_outlined,
+                                          ),
+                                          title: const Text(
+                                            'Elegir foto o documento',
+                                          ),
+                                          onTap: () async => Navigator.pop(
+                                            sheetContext,
+                                            await AttachmentService.pickFiles(),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                            if (selected != null) {
+                              setM(() => pendingAttachments.addAll(selected));
+                            }
+                          },
+                          icon: const Icon(Icons.attach_file),
+                          label: Text(
+                            pendingAttachments.isEmpty
+                                ? 'Adjuntar archivo'
+                                : '${pendingAttachments.length} archivo(s) seleccionados',
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: () async {
+                              final name = nameCtrl.text.trim();
+                              final purchasePrice = double.tryParse(
+                                purchasePriceCtrl.text.trim().replaceAll(
+                                  ',',
+                                  '.',
+                                ),
+                              );
+                              final currentValue = double.tryParse(
+                                estimatedValueCtrl.text.trim().replaceAll(
+                                  ',',
+                                  '.',
+                                ),
+                              );
+                              final custom = customCategoryCtrl.text.trim();
+                              if (name.isEmpty ||
+                                  purchasePrice == null ||
+                                  currentValue == null ||
+                                  purchasePrice < 0 ||
+                                  currentValue < 0 ||
+                                  (selectedCategories.isEmpty &&
+                                      custom.isEmpty) ||
+                                  (locationStatus == 'IN_CUSTODY' &&
+                                      responsiblePersonCtrl.text
+                                          .trim()
+                                          .isEmpty)) {
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      locationStatus == 'IN_CUSTODY' &&
+                                              responsiblePersonCtrl.text
+                                                  .trim()
+                                                  .isEmpty
+                                          ? 'Indica quién tiene encargado el bien.'
+                                          : 'Completa el nombre, ambos valores y al menos una categoría.',
+                                    ),
+                                  ),
+                                );
+                                return;
+                              }
+
+                              final category = selectedCategories.isNotEmpty
+                                  ? selectedCategories.first
+                                  : custom;
+                              try {
+                                final assetId = isEditing
+                                    ? assetToEdit['id'] as int
+                                    : await LocalDbService.insertLocalAsset(
+                                        name: name,
+                                        category: category,
+                                        purchasePrice: purchasePrice,
+                                        currentEstimatedValue: currentValue,
+                                        roomLocation: selectedRoomLocation,
+                                        locationId: selectedLocationId,
+                                        locationStatus: locationStatus,
+                                        responsiblePerson:
+                                            locationStatus == 'IN_CUSTODY'
+                                            ? responsiblePersonCtrl.text
+                                            : null,
+                                        categories: selectedCategories.toList(),
+                                        customCategory: custom,
+                                        origin: originCtrl.text,
+                                        purchaseDate: purchaseDate == null
+                                            ? null
+                                            : DateFormat(
+                                                'yyyy-MM-dd',
+                                              ).format(purchaseDate!),
+                                        warrantyExpirationDate:
+                                            warrantyDate == null
+                                            ? null
+                                            : DateFormat(
+                                                'yyyy-MM-dd',
+                                              ).format(warrantyDate!),
+                                        isShared: isShared,
+                                      );
+                                if (isEditing) {
+                                  await LocalDbService.updateLocalAsset(
+                                    id: assetId,
+                                    name: name,
+                                    category: category,
+                                    purchasePrice: purchasePrice,
+                                    currentEstimatedValue: currentValue,
+                                    categories: selectedCategories.toList(),
+                                    customCategory: custom,
+                                    roomLocation: selectedRoomLocation,
+                                    locationId: selectedLocationId,
+                                    locationStatus: locationStatus,
+                                    responsiblePerson:
+                                        locationStatus == 'IN_CUSTODY'
+                                        ? responsiblePersonCtrl.text
+                                        : null,
+                                    origin: originCtrl.text,
+                                    purchaseDate: purchaseDate == null
+                                        ? null
+                                        : DateFormat(
+                                            'yyyy-MM-dd',
+                                          ).format(purchaseDate!),
+                                    warrantyExpirationDate: warrantyDate == null
+                                        ? null
+                                        : DateFormat(
+                                            'yyyy-MM-dd',
+                                          ).format(warrantyDate!),
+                                    isShared: isShared,
+                                  );
+                                }
+                                for (final file in pendingAttachments) {
+                                  await LocalDbService.insertLocalAttachment(
+                                    entityType: 'ASSET',
+                                    entityId: assetId,
+                                    filePath: file.filePath,
+                                    fileName: file.fileName,
+                                    mimeType: file.mimeType,
+                                  );
+                                }
+                                if (!ctx.mounted) return;
+                                Navigator.pop(ctx);
+                                await loadLocalData();
+                              } catch (error) {
+                                if (!ctx.mounted) return;
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      'No se pudo guardar el bien: $error',
+                                    ),
+                                  ),
+                                );
+                              }
+                            },
+                            icon: Icon(
+                              isEditing ? Icons.save_outlined : Icons.add,
+                            ),
+                            label: Text(
+                              isEditing ? 'Guardar cambios' : 'Agregar bien',
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -12498,6 +14289,97 @@ class _MainScreenState extends State<MainScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _importNotionAssetsCsv() async {
+    try {
+      final selected = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['csv'],
+        withData: true,
+      );
+      if (selected == null) return;
+      if (selected.files.isEmpty || selected.files.single.bytes == null) {
+        throw const FormatException('No se pudo leer el archivo seleccionado.');
+      }
+
+      final csvContents = utf8.decode(selected.files.single.bytes!);
+      final rows = NotionAssetCsvImportService.parse(csvContents);
+      if (!mounted) return;
+
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('Importar ${rows.length} bienes'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Precio se guardará como precio de compra y valor estimado actual. Se conservarán el origen y todas las categorías. La fecha de compra quedará vacía porque el CSV no la incluye.',
+                ),
+                const SizedBox(height: 12),
+                ...rows
+                    .take(4)
+                    .map(
+                      (row) => ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          row.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          row.categories.join(', '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Text(
+                          'S/ ${row.purchasePrice.toStringAsFixed(2)}',
+                        ),
+                      ),
+                    ),
+                if (rows.length > 4) Text('y ${rows.length - 4} bienes más...'),
+                const SizedBox(height: 8),
+                const Text(
+                  'Si ya importaste este archivo, las filas idénticas se omitirán.',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Importar'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+
+      final result = await LocalDbService.importNotionAssets(rows);
+      await loadLocalData();
+      if (!mounted) return;
+      final message = result.skipped == 0
+          ? '${result.imported} bienes importados.'
+          : '${result.imported} bienes importados; ${result.skipped} filas idénticas omitidas.';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo importar el CSV: $error')),
+      );
+    }
   }
 
   // 4. DIÁLOGO CREAR SUSCRIPCIÓN / PAGO FIJO (CON MONEDA DINÁMICA)

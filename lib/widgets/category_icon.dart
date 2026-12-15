@@ -36,7 +36,14 @@ Widget buildCategoryIcon(
     if (icon != null) return Icon(icon, size: size, color: color);
   }
 
-  final name = (category?['name'] as String? ?? '').toLowerCase();
+  final name = (category?['name'] as String? ?? '')
+      .toLowerCase()
+      .replaceAll('á', 'a')
+      .replaceAll('é', 'e')
+      .replaceAll('í', 'i')
+      .replaceAll('ó', 'o')
+      .replaceAll('ú', 'u')
+      .replaceAll('ü', 'u');
   final icon = switch (name) {
     final value when value.contains('reembolso') =>
       Icons.call_received_outlined,
@@ -62,12 +69,66 @@ Widget buildCategoryIcon(
         when value.contains('educación') || value.contains('educacion') =>
       Icons.school_outlined,
     final value when value.contains('entretenimiento') => Icons.movie_outlined,
+    final value
+        when value.contains('consola') || value.contains('videojuego') =>
+      Icons.sports_esports_outlined,
+    final value
+        when value.contains('electrodom') ||
+            value.contains('electron') ||
+            value.contains('tecnolog') ||
+            value.contains('comput') ||
+            value.contains('informat') =>
+      Icons.devices_outlined,
+    final value
+        when value.contains('vehicul') ||
+            value.contains('automovil') ||
+            value.contains('motocicleta') ||
+            value.contains('bicicleta') =>
+      Icons.directions_car_outlined,
+    final value
+        when value.contains('mueble') ||
+            value.contains('decor') ||
+            value.contains('sofa') ||
+            value.contains('silla') ||
+            value.contains('cama') =>
+      Icons.chair_outlined,
+    final value
+        when value.contains('cocina') ||
+            value.contains('utensilio') ||
+            value.contains('vajilla') =>
+      Icons.restaurant_outlined,
+    final value
+        when value.contains('herramienta') || value.contains('ferreteria') =>
+      Icons.build_outlined,
+    final value
+        when value.contains('ropa') ||
+            value.contains('vestimenta') ||
+            value.contains('calzado') =>
+      Icons.checkroom_outlined,
+    final value
+        when value.contains('deporte') ||
+            value.contains('fitness') ||
+            value.contains('ejercicio') =>
+      Icons.sports_soccer,
+    final value
+        when value.contains('libro') ||
+            value.contains('lectura') ||
+            value.contains('estudio') =>
+      Icons.menu_book_outlined,
+    final value
+        when value.contains('musica') || value.contains('instrumento') =>
+      Icons.music_note_outlined,
+    final value when value.contains('limpieza') => Icons.cleaning_services,
+    final value when value.contains('mascota') => Icons.pets_outlined,
+    final value when value.contains('juguete') => Icons.toys_outlined,
     final value when value.contains('sueldo') || value.contains('ingreso') =>
       Icons.payments_outlined,
     final value when value.contains('compra') => Icons.shopping_bag_outlined,
     _ =>
       category?['type'] == 'INCOME'
           ? Icons.trending_up
+          : category?['type'] == 'ASSET'
+          ? Icons.inventory_2_outlined
           : Icons.category_outlined,
   };
   return Icon(icon, size: size, color: color);

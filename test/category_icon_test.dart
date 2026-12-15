@@ -41,4 +41,47 @@ void main() {
       ),
     );
   });
+
+  test('uses recognizable icons for imported asset categories', () {
+    final consoles = buildCategoryIcon({'name': 'Consolas', 'type': 'ASSET'});
+    final electronics = buildCategoryIcon({
+      'name': 'Electrónico',
+      'type': 'ASSET',
+    });
+    final entertainment = buildCategoryIcon({
+      'name': 'Entretenimiento',
+      'type': 'ASSET',
+    });
+
+    expect(
+      consoles,
+      isA<Icon>().having(
+        (widget) => widget.icon,
+        'icon',
+        Icons.sports_esports_outlined,
+      ),
+    );
+    expect(
+      electronics,
+      isA<Icon>().having(
+        (widget) => widget.icon,
+        'icon',
+        Icons.devices_outlined,
+      ),
+    );
+    expect(
+      entertainment,
+      isA<Icon>().having((widget) => widget.icon, 'icon', Icons.movie_outlined),
+    );
+  });
+
+  test('uses a configured emoji instead of the category fallback icon', () {
+    final icon = buildCategoryIcon({
+      'name': 'Consolas',
+      'type': 'ASSET',
+      'iconEmoji': '🎮',
+    });
+
+    expect(icon, isA<Text>().having((widget) => widget.data, 'data', '🎮'));
+  });
 }

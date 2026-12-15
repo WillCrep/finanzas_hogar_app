@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/notion_asset_import_row.dart';
 import 'automatic_payment_schedule.dart';
 import 'card_debt_settlement_service.dart';
 import 'exchange_rate_service.dart';
@@ -49,6 +50,17 @@ class LocalDbService {
     (3, 'Tarjeta de Crédito'),
     (4, 'Cuenta de Ahorros'),
     (5, 'Billetera Digital'),
+  ];
+  static const _defaultAssetRooms = [
+    'Sala',
+    'Comedor',
+    'Cocina',
+    'Dormitorio',
+    'Baño',
+    'Lavandería',
+    'Estudio',
+    'Almacén',
+    'Garaje',
   ];
 
   static String _newStableId() {
@@ -118,7 +130,7 @@ class LocalDbService {
 
     return await openDatabase(
       path,
-      version: 32,
+      version: 36,
       onCreate: (db, version) async {
         // 1. Cuentas
         await db.execute('''
@@ -215,7 +227,10 @@ class LocalDbService {
           )
         ''');
 
-        // 4. Bienes / Patrimonio
+        // 4. Ubicaciones del patrimonio
+        await _createAssetLocationTables(db);
+
+        // 5. Bienes / Patrimonio
         await db.execute('''
           CREATE TABLE assets (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -225,15 +240,22 @@ class LocalDbService {
             purchasePrice REAL NOT NULL,
             currentEstimatedValue REAL NOT NULL,
             roomLocation TEXT,
+            locationId INTEGER,
+            locationStatus TEXT NOT NULL DEFAULT 'AT_LOCATION',
+            responsiblePerson TEXT,
             categoriesJson TEXT,
             customCategory TEXT,
+            origin TEXT,
+            purchaseDate TEXT,
             warrantyExpirationDate TEXT,
             isShared INTEGER DEFAULT 0,
             is_synced INTEGER DEFAULT 0
           )
         ''');
+        final defaultLocationId = await _ensureDefaultAssetLocation(db);
+        await _seedDefaultAssetRooms(db, defaultLocationId);
 
-        // 5. Suscripciones / Pagos Fijos
+        // 6. Suscripciones / Pagos Fijos
         await db.execute('''
           CREATE TABLE subscriptions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -576,8 +598,227 @@ class LocalDbService {
             ")",
           );
         }
+        if (oldVersion < 33) {
+          if (!await _hasColumn(db, 'assets', 'origin')) {
+            await db.execute('ALTER TABLE assets ADD COLUMN origin TEXT');
+          }
+          if (!await _hasColumn(db, 'assets', 'notionCreatedAt')) {
+            await db.execute(
+              'ALTER TABLE assets ADD COLUMN notionCreatedAt TEXT',
+            );
+          }
+        }
+        if (oldVersion < 34) {
+          if (!await _hasColumn(db, 'assets', 'purchaseDate')) {
+            await db.execute('ALTER TABLE assets ADD COLUMN purchaseDate TEXT');
+          }
+          if (await _hasColumn(db, 'assets', 'notionCreatedAt')) {
+            await db.execute('UPDATE assets SET notionCreatedAt = NULL');
+          }
+        }
+        if (oldVersion < 35) {
+          await _createAssetLocationTables(db);
+          if (!await _hasColumn(db, 'assets', 'locationId')) {
+            await db.execute(
+              'ALTER TABLE assets ADD COLUMN locationId INTEGER',
+            );
+          }
+          if (!await _hasColumn(db, 'assets', 'locationStatus')) {
+            await db.execute(
+              "ALTER TABLE assets ADD COLUMN locationStatus TEXT NOT NULL DEFAULT 'AT_LOCATION'",
+            );
+          }
+          if (!await _hasColumn(db, 'assets', 'responsiblePerson')) {
+            await db.execute(
+              'ALTER TABLE assets ADD COLUMN responsiblePerson TEXT',
+            );
+          }
+          await _ensureDefaultAssetLocation(db);
+        }
+        if (oldVersion < 36) {
+          await _createAssetLocationTables(db);
+          await _ensureDefaultAssetLocation(db);
+          await _migrateAssetCategoriesToCatalog(db);
+          await _migrateExistingAssetRooms(db);
+        }
       },
     );
+  }
+
+  static Future<void> _createAssetLocationTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS asset_locations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        type TEXT NOT NULL DEFAULT 'RESIDENCE',
+        isActive INTEGER NOT NULL DEFAULT 1
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS asset_movements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        assetId INTEGER NOT NULL,
+        fromLocationId INTEGER,
+        toLocationId INTEGER,
+        fromRoomLocation TEXT,
+        toRoomLocation TEXT,
+        fromStatus TEXT,
+        toStatus TEXT,
+        fromResponsiblePerson TEXT,
+        toResponsiblePerson TEXT,
+        movedAt TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS asset_rooms (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        locationId INTEGER NOT NULL,
+        name TEXT NOT NULL COLLATE NOCASE,
+        UNIQUE(locationId, name)
+      )
+    ''');
+  }
+
+  static Future<int> _ensureDefaultAssetLocation(DatabaseExecutor db) async {
+    await db.insert('asset_locations', {
+      'name': 'Casa',
+      'type': 'RESIDENCE',
+      'isActive': 1,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    final rows = await db.query(
+      'asset_locations',
+      columns: ['id'],
+      where: 'name = ?',
+      whereArgs: ['Casa'],
+      limit: 1,
+    );
+    final locationId = rows.single['id'] as int;
+    await db.update('assets', {
+      'locationId': locationId,
+    }, where: 'locationId IS NULL');
+    return locationId;
+  }
+
+  static Future<void> _seedDefaultAssetRooms(
+    DatabaseExecutor db,
+    int locationId,
+  ) async {
+    final batch = db.batch();
+    for (final name in _defaultAssetRooms) {
+      batch.insert('asset_rooms', {
+        'locationId': locationId,
+        'name': name,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  static Future<void> _syncAssetCategoriesToCatalog(
+    DatabaseExecutor db,
+    Iterable<String> names,
+  ) async {
+    final existing = await db.query(
+      'categories',
+      columns: ['name'],
+      where: 'type = ?',
+      whereArgs: ['ASSET'],
+    );
+    final existingNames = existing
+        .map((category) => (category['name'] as String).trim().toLowerCase())
+        .toSet();
+    final batch = db.batch();
+    var pending = false;
+    for (final rawName in names) {
+      final name = rawName.trim();
+      if (name.isEmpty || !existingNames.add(name.toLowerCase())) continue;
+      batch.insert('categories', {
+        'name': name,
+        'type': 'ASSET',
+        'color': '#6BA292',
+        'is_synced': 0,
+      });
+      pending = true;
+    }
+    if (pending) await batch.commit(noResult: true);
+  }
+
+  static Future<void> _migrateAssetCategoriesToCatalog(
+    DatabaseExecutor db,
+  ) async {
+    final assets = await db.query(
+      'assets',
+      columns: ['category', 'categoriesJson', 'customCategory'],
+    );
+    final names = <String>[];
+    for (final asset in assets) {
+      final rawCategories = asset['categoriesJson'] as String?;
+      if (rawCategories?.isNotEmpty == true) {
+        final decoded = jsonDecode(rawCategories!);
+        if (decoded is List) names.addAll(decoded.whereType<String>());
+      } else if (asset['category'] is String) {
+        names.add(asset['category'] as String);
+      }
+      final customCategory = asset['customCategory'] as String?;
+      if (customCategory != null) names.add(customCategory);
+    }
+    await _syncAssetCategoriesToCatalog(db, names);
+  }
+
+  static Future<void> _migrateExistingAssetRooms(DatabaseExecutor db) async {
+    final locations = await db.query(
+      'asset_locations',
+      columns: ['id'],
+      where: 'isActive = 1',
+    );
+    for (final location in locations) {
+      await _seedDefaultAssetRooms(db, location['id'] as int);
+    }
+
+    final assets = await db.query(
+      'assets',
+      columns: ['id', 'locationId', 'roomLocation'],
+    );
+    for (final asset in assets) {
+      final rawRoom = asset['roomLocation'] as String?;
+      final room = rawRoom?.trim().replaceAll(RegExp(r'\s+'), ' ');
+      final locationId =
+          asset['locationId'] as int? ?? await _ensureDefaultAssetLocation(db);
+      if (room == null || room.isEmpty) {
+        if (rawRoom?.isNotEmpty == true || asset['locationId'] == null) {
+          await db.update(
+            'assets',
+            {'roomLocation': null, 'locationId': locationId},
+            where: 'id = ?',
+            whereArgs: [asset['id']],
+          );
+        }
+        continue;
+      }
+      final matchingRooms = await db.query(
+        'asset_rooms',
+        columns: ['name'],
+        where: 'locationId = ? AND name = ?',
+        whereArgs: [locationId, room],
+        limit: 1,
+      );
+      final canonicalRoom = matchingRooms.isNotEmpty
+          ? matchingRooms.single['name'] as String
+          : room;
+      if (matchingRooms.isEmpty) {
+        await db.insert('asset_rooms', {
+          'locationId': locationId,
+          'name': room,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+      if (rawRoom != canonicalRoom || asset['locationId'] == null) {
+        await db.update(
+          'assets',
+          {'roomLocation': canonicalRoom, 'locationId': locationId},
+          where: 'id = ?',
+          whereArgs: [asset['id']],
+        );
+      }
+    }
   }
 
   static Future<void> _createHouseholdTables(DatabaseExecutor db) async {
@@ -3358,6 +3599,218 @@ class LocalDbService {
     return await client.query('assets', orderBy: 'currentEstimatedValue DESC');
   }
 
+  static Future<List<Map<String, dynamic>>> getLocalAssetLocations({
+    bool includeInactive = false,
+  }) async {
+    final client = await db;
+    return client.query(
+      'asset_locations',
+      where: includeInactive ? null : 'isActive = 1',
+      orderBy: 'name COLLATE NOCASE',
+    );
+  }
+
+  static Future<int> saveLocalAssetLocation({
+    int? id,
+    required String name,
+    required String type,
+  }) async {
+    final client = await db;
+    final normalizedName = name.trim();
+    if (normalizedName.isEmpty) {
+      throw ArgumentError('El nombre de la ubicación es obligatorio.');
+    }
+    final values = {'name': normalizedName, 'type': type, 'isActive': 1};
+    if (id == null) {
+      return client.transaction((transaction) async {
+        final locationId = await transaction.insert(
+          'asset_locations',
+          values,
+          conflictAlgorithm: ConflictAlgorithm.abort,
+        );
+        await _seedDefaultAssetRooms(transaction, locationId);
+        return locationId;
+      });
+    }
+    await client.update(
+      'asset_locations',
+      values,
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    return id;
+  }
+
+  static Future<List<Map<String, dynamic>>> getLocalAssetRooms({
+    int? locationId,
+  }) async {
+    final client = await db;
+    return client.query(
+      'asset_rooms',
+      where: locationId == null ? null : 'locationId = ?',
+      whereArgs: locationId == null ? null : [locationId],
+      orderBy: 'name COLLATE NOCASE',
+    );
+  }
+
+  static Future<int> saveLocalAssetRoom({
+    int? id,
+    required int locationId,
+    required String name,
+  }) async {
+    final client = await db;
+    final normalizedName = name.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (normalizedName.isEmpty) {
+      throw ArgumentError('El nombre del ambiente es obligatorio.');
+    }
+    return client.transaction((transaction) async {
+      final previousRows = id == null
+          ? <Map<String, Object?>>[]
+          : await transaction.query(
+              'asset_rooms',
+              where: 'id = ? AND locationId = ?',
+              whereArgs: [id, locationId],
+              limit: 1,
+            );
+      final duplicateRows = await transaction.query(
+        'asset_rooms',
+        where: id == null
+            ? 'locationId = ? AND name = ?'
+            : 'locationId = ? AND name = ? AND id != ?',
+        whereArgs: id == null
+            ? [locationId, normalizedName]
+            : [locationId, normalizedName, id],
+        limit: 1,
+      );
+      if (duplicateRows.isNotEmpty) {
+        if (previousRows.isEmpty) {
+          throw StateError('Ese ambiente ya existe en esta ubicación.');
+        }
+        final previousName = previousRows.single['name'] as String;
+        final canonical = duplicateRows.single;
+        await transaction.update(
+          'assets',
+          {'roomLocation': canonical['name']},
+          where: 'locationId = ? AND roomLocation = ?',
+          whereArgs: [locationId, previousName],
+        );
+        await transaction.delete(
+          'asset_rooms',
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        return canonical['id'] as int;
+      }
+
+      if (previousRows.isEmpty) {
+        return transaction.insert('asset_rooms', {
+          'locationId': locationId,
+          'name': normalizedName,
+        });
+      }
+      final previousName = previousRows.single['name'] as String;
+      await transaction.update(
+        'asset_rooms',
+        {'name': normalizedName},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      await transaction.update(
+        'assets',
+        {'roomLocation': normalizedName},
+        where: 'locationId = ? AND roomLocation = ?',
+        whereArgs: [locationId, previousName],
+      );
+      return id!;
+    });
+  }
+
+  static Future<bool> deleteLocalAssetRoom({
+    required int id,
+    required int locationId,
+  }) async {
+    final client = await db;
+    return client.transaction((transaction) async {
+      final roomRows = await transaction.query(
+        'asset_rooms',
+        columns: ['name'],
+        where: 'id = ? AND locationId = ?',
+        whereArgs: [id, locationId],
+        limit: 1,
+      );
+      if (roomRows.isEmpty) return false;
+      final assignments = await transaction.query(
+        'assets',
+        columns: ['id'],
+        where: 'locationId = ? AND roomLocation = ?',
+        whereArgs: [locationId, roomRows.single['name']],
+        limit: 1,
+      );
+      if (assignments.isNotEmpty) return false;
+      return await transaction.delete(
+            'asset_rooms',
+            where: 'id = ?',
+            whereArgs: [id],
+          ) >
+          0;
+    });
+  }
+
+  static Future<bool> deleteLocalAssetLocation(int id) async {
+    final client = await db;
+    return client.transaction((transaction) async {
+      final assetReferences = await transaction.query(
+        'assets',
+        columns: ['id'],
+        where: 'locationId = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      final movementReferences = await transaction.query(
+        'asset_movements',
+        columns: ['id'],
+        where: 'fromLocationId = ? OR toLocationId = ?',
+        whereArgs: [id, id],
+        limit: 1,
+      );
+      if (assetReferences.isNotEmpty || movementReferences.isNotEmpty) {
+        return false;
+      }
+      await transaction.delete(
+        'asset_rooms',
+        where: 'locationId = ?',
+        whereArgs: [id],
+      );
+      return await transaction.delete(
+            'asset_locations',
+            where: 'id = ?',
+            whereArgs: [id],
+          ) >
+          0;
+    });
+  }
+
+  static Future<List<Map<String, dynamic>>> getLocalAssetMovements(
+    int assetId,
+  ) async {
+    final client = await db;
+    return client.rawQuery(
+      '''
+      SELECT movements.*,
+        source.name AS fromLocationName,
+        destination.name AS toLocationName
+      FROM asset_movements AS movements
+      LEFT JOIN asset_locations AS source
+        ON source.id = movements.fromLocationId
+      LEFT JOIN asset_locations AS destination
+        ON destination.id = movements.toLocationId
+      WHERE movements.assetId = ?
+      ORDER BY movements.movedAt DESC, movements.id DESC
+      ''',
+      [assetId],
+    );
+  }
+
   // Obtener Suscripciones Locales
   static Future<List<Map<String, dynamic>>> getLocalSubscriptions() async {
     final client = await db;
@@ -3422,6 +3875,7 @@ class LocalDbService {
       'subscriptions',
       where: 'is_synced = 1',
     );
+    final defaultAssetLocationId = await _ensureDefaultAssetLocation(client);
     final retainedSubscriptionIds = <int>{};
     final batch = client.batch();
 
@@ -3498,6 +3952,15 @@ class LocalDbService {
     // Guardar Bienes
     batch.delete('assets', where: 'is_synced = 1');
     for (var ast in assets) {
+      final rawCategoriesJson = ast['categoriesJson'];
+      final rawCategories = ast['categories'];
+      final categoriesJson = rawCategoriesJson is String
+          ? rawCategoriesJson
+          : rawCategories is List
+          ? jsonEncode(rawCategories)
+          : jsonEncode([
+              rawCategories is String ? rawCategories : ast['category'],
+            ]);
       batch.insert('assets', {
         'cloudId': ast['id'],
         'name': ast['name'],
@@ -3505,6 +3968,12 @@ class LocalDbService {
         'purchasePrice': ast['purchasePrice'],
         'currentEstimatedValue': ast['currentEstimatedValue'],
         'roomLocation': ast['roomLocation'],
+        'locationId': ast['locationId'] ?? defaultAssetLocationId,
+        'locationStatus': ast['locationStatus'] ?? 'AT_LOCATION',
+        'responsiblePerson': ast['responsiblePerson'],
+        'categoriesJson': categoriesJson,
+        'origin': ast['origin'],
+        'purchaseDate': ast['purchaseDate'],
         'warrantyExpirationDate': ast['warrantyExpirationDate'],
         'isShared': ast['isShared'] == true ? 1 : 0,
         'is_synced': 1,
@@ -3913,22 +4382,274 @@ class LocalDbService {
     String? warrantyExpirationDate,
     List<String> categories = const [],
     String? customCategory,
+    String? origin,
+    String? purchaseDate,
+    int? locationId,
+    String locationStatus = 'AT_LOCATION',
+    String? responsiblePerson,
     required bool isShared,
   }) async {
     final client = await db;
-    return client.insert('assets', {
-      'name': name,
-      'category': category,
-      'purchasePrice': purchasePrice,
-      'currentEstimatedValue': currentEstimatedValue,
-      'roomLocation': roomLocation,
-      'categoriesJson': jsonEncode(categories),
-      'customCategory': customCategory?.trim().isEmpty == true
+    return client.transaction((transaction) async {
+      final defaultLocationId =
+          locationId ?? await _ensureDefaultAssetLocation(transaction);
+      final normalizedResponsible = responsiblePerson?.trim();
+      final id = await transaction.insert('assets', {
+        'name': name,
+        'category': category,
+        'purchasePrice': purchasePrice,
+        'currentEstimatedValue': currentEstimatedValue,
+        'roomLocation': roomLocation,
+        'locationId': defaultLocationId,
+        'locationStatus': locationStatus,
+        'responsiblePerson': normalizedResponsible?.isEmpty == true
+            ? null
+            : normalizedResponsible,
+        'categoriesJson': jsonEncode(categories),
+        'customCategory': customCategory?.trim().isEmpty == true
+            ? null
+            : customCategory?.trim(),
+        'origin': origin?.trim().isEmpty == true ? null : origin?.trim(),
+        'purchaseDate': purchaseDate,
+        'warrantyExpirationDate': warrantyExpirationDate,
+        'isShared': isShared ? 1 : 0,
+        'is_synced': 0,
+      });
+      await transaction.insert('asset_movements', {
+        'assetId': id,
+        'toLocationId': defaultLocationId,
+        'toRoomLocation': roomLocation?.trim().isEmpty == true
+            ? null
+            : roomLocation?.trim(),
+        'toStatus': locationStatus,
+        'toResponsiblePerson': normalizedResponsible?.isEmpty == true
+            ? null
+            : normalizedResponsible,
+        'movedAt': DateTime.now().toIso8601String(),
+      });
+      return id;
+    });
+  }
+
+  static String _notionAssetImportKey({
+    required String name,
+    required double purchasePrice,
+    required List<String> categories,
+    required String? origin,
+    required String? purchaseDate,
+  }) {
+    final normalizedCategories =
+        categories.map((category) => category.trim().toLowerCase()).toList()
+          ..sort();
+    return jsonEncode([
+      name.trim().toLowerCase(),
+      purchasePrice.toStringAsFixed(2),
+      normalizedCategories,
+      origin?.trim().toLowerCase() ?? '',
+      purchaseDate?.trim() ?? '',
+    ]);
+  }
+
+  static Future<({int imported, int skipped})> importNotionAssets(
+    List<NotionAssetImportRow> rows,
+  ) async {
+    final client = await db;
+    return client.transaction((transaction) async {
+      await _syncAssetCategoriesToCatalog(
+        transaction,
+        rows.expand((row) => row.categories),
+      );
+      final existing = await transaction.query(
+        'assets',
+        columns: [
+          'name',
+          'purchasePrice',
+          'category',
+          'categoriesJson',
+          'origin',
+          'purchaseDate',
+        ],
+      );
+      final existingCounts = <String, int>{};
+      for (final asset in existing) {
+        final rawCategories = asset['categoriesJson'] as String?;
+        final decodedCategories = rawCategories == null
+            ? null
+            : jsonDecode(rawCategories);
+        final categories = decodedCategories is List
+            ? decodedCategories.whereType<String>().toList()
+            : [asset['category'] as String? ?? ''];
+        final key = _notionAssetImportKey(
+          name: asset['name'] as String? ?? '',
+          purchasePrice: (asset['purchasePrice'] as num?)?.toDouble() ?? 0,
+          categories: categories,
+          origin: asset['origin'] as String?,
+          purchaseDate: asset['purchaseDate'] as String?,
+        );
+        existingCounts.update(key, (count) => count + 1, ifAbsent: () => 1);
+      }
+
+      var imported = 0;
+      var skipped = 0;
+      for (final row in rows) {
+        final key = _notionAssetImportKey(
+          name: row.name,
+          purchasePrice: row.purchasePrice,
+          categories: row.categories,
+          origin: row.origin,
+          purchaseDate: null,
+        );
+        final existingCount = existingCounts[key] ?? 0;
+        if (existingCount > 0) {
+          existingCounts[key] = existingCount - 1;
+          skipped++;
+          continue;
+        }
+        await transaction.insert('assets', {
+          'name': row.name,
+          'category': row.categories.first,
+          'purchasePrice': row.purchasePrice,
+          'currentEstimatedValue': row.purchasePrice,
+          'categoriesJson': jsonEncode(row.categories),
+          'locationId': await _ensureDefaultAssetLocation(transaction),
+          'locationStatus': 'AT_LOCATION',
+          'origin': row.origin,
+          'purchaseDate': null,
+          'isShared': 0,
+          'is_synced': 0,
+        });
+        imported++;
+      }
+      return (imported: imported, skipped: skipped);
+    });
+  }
+
+  static Future<int> updateLocalAsset({
+    required int id,
+    required String name,
+    required String category,
+    required double purchasePrice,
+    required double currentEstimatedValue,
+    required List<String> categories,
+    String? customCategory,
+    String? roomLocation,
+    String? origin,
+    String? purchaseDate,
+    String? warrantyExpirationDate,
+    int? locationId,
+    String locationStatus = 'AT_LOCATION',
+    String? responsiblePerson,
+    required bool isShared,
+  }) async {
+    final client = await db;
+    return client.transaction((transaction) async {
+      final previousRows = await transaction.query(
+        'assets',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (previousRows.isEmpty) return 0;
+      final previous = previousRows.single;
+      final targetLocationId =
+          locationId ??
+          previous['locationId'] as int? ??
+          await _ensureDefaultAssetLocation(transaction);
+      final normalizedRoom = roomLocation?.trim();
+      final normalizedResponsible = responsiblePerson?.trim();
+      final normalizedRoomValue = normalizedRoom?.isEmpty == true
           ? null
-          : customCategory?.trim(),
-      'warrantyExpirationDate': warrantyExpirationDate,
-      'isShared': isShared ? 1 : 0,
-      'is_synced': 0,
+          : normalizedRoom;
+      final normalizedResponsibleValue = normalizedResponsible?.isEmpty == true
+          ? null
+          : normalizedResponsible;
+      final values = {
+        'name': name.trim(),
+        'category': category,
+        'purchasePrice': purchasePrice,
+        'currentEstimatedValue': currentEstimatedValue,
+        'categoriesJson': jsonEncode(categories),
+        'customCategory': customCategory?.trim().isEmpty == true
+            ? null
+            : customCategory?.trim(),
+        'roomLocation': normalizedRoomValue,
+        'locationId': targetLocationId,
+        'locationStatus': locationStatus,
+        'responsiblePerson': normalizedResponsibleValue,
+        'origin': origin?.trim().isEmpty == true ? null : origin?.trim(),
+        'purchaseDate': purchaseDate,
+        'warrantyExpirationDate': warrantyExpirationDate,
+        'isShared': isShared ? 1 : 0,
+        'is_synced': 0,
+      };
+      final updated = await transaction.update(
+        'assets',
+        values,
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      final previousLocationId = previous['locationId'] as int?;
+      final previousRoom = previous['roomLocation'] as String?;
+      final previousStatus =
+          previous['locationStatus'] as String? ?? 'AT_LOCATION';
+      final previousResponsible = previous['responsiblePerson'] as String?;
+      if (previousLocationId != targetLocationId ||
+          previousRoom != normalizedRoomValue ||
+          previousStatus != locationStatus ||
+          previousResponsible != normalizedResponsibleValue) {
+        await transaction.insert('asset_movements', {
+          'assetId': id,
+          'fromLocationId': previousLocationId,
+          'toLocationId': targetLocationId,
+          'fromRoomLocation': previousRoom,
+          'toRoomLocation': normalizedRoomValue,
+          'fromStatus': previousStatus,
+          'toStatus': locationStatus,
+          'fromResponsiblePerson': previousResponsible,
+          'toResponsiblePerson': normalizedResponsibleValue,
+          'movedAt': DateTime.now().toIso8601String(),
+        });
+      }
+      return updated;
+    });
+  }
+
+  static Future<({bool deleted, List<String> attachmentPaths})>
+  deleteLocalAsset(int id) async {
+    final client = await db;
+    return client.transaction((transaction) async {
+      final deleted = await transaction.delete(
+        'assets',
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (deleted == 0) {
+        return (deleted: false, attachmentPaths: <String>[]);
+      }
+
+      await transaction.delete(
+        'asset_movements',
+        where: 'assetId = ?',
+        whereArgs: [id],
+      );
+      final attachmentRows = await transaction.query(
+        'attachments',
+        columns: ['filePath'],
+        where: 'entityType = ? AND entityId = ?',
+        whereArgs: ['ASSET', id],
+      );
+      await transaction.delete(
+        'attachments',
+        where: 'entityType = ? AND entityId = ?',
+        whereArgs: ['ASSET', id],
+      );
+      return (
+        deleted: true,
+        attachmentPaths: attachmentRows
+            .map((attachment) => attachment['filePath'])
+            .whereType<String>()
+            .toList(),
+      );
     });
   }
 

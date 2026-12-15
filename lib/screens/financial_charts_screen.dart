@@ -6,16 +6,29 @@ import 'package:intl/intl.dart';
 
 import '../services/financial_chart_data.dart';
 import '../theme/app_theme.dart';
+import '../widgets/asset_analytics_section.dart';
 import '../widgets/financial_charts_section.dart';
+
+enum _ChartsView { cashFlow, assets }
 
 class FinancialChartsScreen extends StatefulWidget {
   final List<Map<String, dynamic>> transactions;
   final List<Map<String, dynamic>> accounts;
+  final List<Map<String, dynamic>> assets;
+  final List<Map<String, dynamic>> assetLocations;
+  final String initialSection;
+  final String? initialCategory;
+  final int? initialLocationId;
 
   const FinancialChartsScreen({
     super.key,
     required this.transactions,
     required this.accounts,
+    this.assets = const [],
+    this.assetLocations = const [],
+    this.initialSection = 'CASHFLOW',
+    this.initialCategory,
+    this.initialLocationId,
   });
 
   @override
@@ -25,6 +38,15 @@ class FinancialChartsScreen extends StatefulWidget {
 class _FinancialChartsScreenState extends State<FinancialChartsScreen> {
   String? _currency;
   bool _showProjection = true;
+  late _ChartsView _selectedView;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedView = widget.initialSection == 'ASSETS'
+        ? _ChartsView.assets
+        : _ChartsView.cashFlow;
+  }
 
   String _formatCurrency(num value, {bool compact = false}) {
     final symbol = switch (_currency) {
@@ -57,20 +79,59 @@ class _FinancialChartsScreenState extends State<FinancialChartsScreen> {
         : currencies.firstOrNull ?? 'PEN';
     _currency = currency;
 
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          child: SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<_ChartsView>(
+              segments: const [
+                ButtonSegment(
+                  value: _ChartsView.cashFlow,
+                  label: Text('Flujo'),
+                  icon: Icon(Icons.swap_vert_rounded),
+                ),
+                ButtonSegment(
+                  value: _ChartsView.assets,
+                  label: Text('Patrimonio'),
+                  icon: Icon(Icons.account_balance_wallet_outlined),
+                ),
+              ],
+              selected: {_selectedView},
+              showSelectedIcon: false,
+              onSelectionChanged: (selection) =>
+                  setState(() => _selectedView = selection.first),
+            ),
+          ),
+        ),
+        Expanded(
+          child: _selectedView == _ChartsView.assets
+              ? AssetAnalyticsSection(
+                  assets: widget.assets,
+                  locations: widget.assetLocations,
+                  initialCategory: widget.initialCategory,
+                  initialLocationId: widget.initialLocationId,
+                )
+              : _buildCashFlowDashboard(currencies, currency),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCashFlowDashboard(List<String> currencies, String currency) {
     final now = DateTime.now();
-    final currentMonth = DateTime(now.year, now.month);
     final pace = FinancialChartData.expensePace(
       transactions: widget.transactions,
       accounts: widget.accounts,
       currency: currency,
-      month: currentMonth,
+      month: DateTime(now.year, now.month),
       asOf: now,
     );
-    final hasExpenses = pace.spentToDate > 0;
     final colorScheme = Theme.of(context).colorScheme;
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 20, 16, 28),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
       children: [
         Row(
           children: [
@@ -124,7 +185,7 @@ class _FinancialChartsScreenState extends State<FinancialChartsScreen> {
           showProjection: _showProjection,
           onProjectionChanged: (value) =>
               setState(() => _showProjection = value),
-          hasExpenses: hasExpenses,
+          hasExpenses: pace.spentToDate > 0,
         ),
         const SizedBox(height: 12),
         FinancialChartsSection(
