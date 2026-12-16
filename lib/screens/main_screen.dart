@@ -2789,6 +2789,17 @@ class _MainScreenState extends State<MainScreen> {
                   : constraints.maxWidth >= 640
                   ? 2
                   : 1;
+              if (columns == 1) {
+                return ListView.separated(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: filteredAssets.length,
+                  itemBuilder: (context, index) =>
+                      _buildAssetCard(filteredAssets[index], compact: true),
+                  separatorBuilder: (context, index) =>
+                      const SizedBox(height: 12),
+                );
+              }
               return GridView.builder(
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
@@ -2849,7 +2860,7 @@ class _MainScreenState extends State<MainScreen> {
     );
   }
 
-  Widget _buildAssetCard(Map<String, dynamic> asset) {
+  Widget _buildAssetCard(Map<String, dynamic> asset, {bool compact = false}) {
     final categories = _assetCategories(
       asset,
     ).where((category) => category != asset['customCategory']).toList();
@@ -2871,6 +2882,7 @@ class _MainScreenState extends State<MainScreen> {
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: Column(
+            mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
@@ -2970,7 +2982,7 @@ class _MainScreenState extends State<MainScreen> {
                     _assetCategoryTag('+${categories.length - 3}'),
                 ],
               ),
-              const Spacer(),
+              if (compact) const SizedBox(height: 14) else const Spacer(),
               Row(
                 children: [
                   Expanded(
